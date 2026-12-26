@@ -80,8 +80,8 @@ their legs record the node that wrote them too.
 member, `no-store`) reads siphon-sip's `GET /admin/gateways` and answers one entry per trunk of the acting
 organisation: `{trunk_id, state, up, total, checks_missed, failure_threshold}`, wrapped as a reading
 (`configured`, `unavailable` with its reason, `value`) so an admin API that is not configured or does not
-answer is said, never shown as a state. `state` is `healthy` (a destination answers), `down` (destinations
-built, none answers), `no_address` (served as a carrier but siphon-sip has no destination for it, which is
+answer is said, never shown as a state. `state` is `healthy` (a destination answers), `checking` (none answers
+yet and at least one has had no probe answer since siphon-sip built it), `down` (destinations built, none answers), `no_address` (served as a carrier but siphon-sip has no destination for it, which is
 a host that does not resolve) or `not_served` (inbound only, never probed). Only groups named by the
 organisation's own trunk ids are read. It is this node's view: every node probes on its own.
 

@@ -751,6 +751,17 @@ pub struct GatewayGroup {
 }
 
 impl GatewayGroup {
+    /// Whether no destination answers yet because siphon-sip has not had a probe answer from any of them
+    /// since it built them: at least one is still `unknown`. From siphon-sip 1.30.0 such a destination is not
+    /// healthy (and so not counted in `up`), but it is not down either: a node that just started, or a trunk
+    /// just saved, reads like this until its first probe round trip. siphon-sip still routes to it, as a last
+    /// resort, so reading it as down would say a trunk is broken when nothing is known about it yet.
+    pub fn awaiting_first_probe(&self) -> bool {
+        self.destinations
+            .iter()
+            .any(|destination| destination.state == Some(DestinationState::Unknown))
+    }
+
     /// The most OPTIONS in a row any destination has missed.
     pub fn checks_missed(&self) -> u32 {
         self.destinations
@@ -770,6 +781,26 @@ pub struct GatewayDestination {
     /// Consecutive OPTIONS that went unanswered.
     #[serde(default)]
     pub checks_missed: u32,
+    /// What siphon-sip makes of the destination, from 1.30.0; absent from an older siphon-sip.
+    #[serde(default)]
+    pub state: Option<DestinationState>,
+}
+
+/// One destination's health as siphon-sip reports it beside `healthy` (siphon-sip 1.30.0 and later).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DestinationState {
+    /// Its group is probed and no probe of it has answered yet.
+    Unknown,
+    /// It answers its probes.
+    Up,
+    /// It stopped answering, or never answered its first probe.
+    Down,
+    /// Its group is not health-checked, so siphon-sip takes it as up.
+    Unprobed,
+    /// A state this version does not know, from a later siphon-sip.
+    #[serde(other)]
+    Other,
 }
 
 /// A client for one siphon-sip's admin API.
@@ -1774,6 +1805,51 @@ mod tests {
         assert!(!groups[0].destinations[0].healthy);
         assert_eq!((groups[1].up, groups[1].total), (0, 0));
         assert_eq!(groups[1].checks_missed(), 0);
+    }
+
+    #[test]
+    fn a_destination_no_probe_has_answered_yet_is_awaited_not_down() {
+        // DERIVED, not captured: the captured shape with the `state` field siphon-sip 1.30.0 writes beside
+        // `healthy` (`gateways_json` in its src/admin/mod.rs at v1.30.0): a destination of a probed group that
+        // has not answered a probe yet is `healthy: false` and `state: "unknown"`, so `up` counts it out.
+        let mut value: serde_json::Value = serde_json::from_str(CAPTURED_GATEWAYS).expect("json");
+        value[0]["up"] = 0.into();
+        value[0]["destinations"][0]["healthy"] = false.into();
+        value[0]["destinations"][0]["state"] = "unknown".into();
+        value[1]["up"] = 0.into();
+        value[1]["destinations"][0]["healthy"] = false.into();
+        value[1]["destinations"][0]["state"] = "down".into();
+        value[1]["destinations"][0]["checks_missed"] = 1.into();
+        let groups: Vec<GatewayGroup> = serde_json::from_value(value).expect("the derived shape");
+        assert_eq!(
+            groups[0].destinations[0].state,
+            Some(DestinationState::Unknown)
+        );
+        assert!(groups[0].awaiting_first_probe());
+        // Positive control: a group whose destination went down on its first failed probe is not awaited.
+        assert_eq!(
+            groups[1].destinations[0].state,
+            Some(DestinationState::Down)
+        );
+        assert!(!groups[1].awaiting_first_probe());
+    }
+
+    #[test]
+    fn a_gateway_list_from_before_destination_states_reads_as_it_did() {
+        // The capture is siphon-sip 1.15.3's, which writes no `state`: nothing is awaited and `healthy`
+        // alone decides, as before.
+        let groups: Vec<GatewayGroup> =
+            serde_json::from_str(CAPTURED_GATEWAYS).expect("the capture");
+        assert_eq!(groups[0].destinations[0].state, None);
+        assert!(!groups[0].awaiting_first_probe());
+        // A state a later siphon-sip adds is read as other, not refused.
+        let mut value: serde_json::Value = serde_json::from_str(CAPTURED_GATEWAYS).expect("json");
+        value[0]["destinations"][0]["state"] = "draining".into();
+        let groups: Vec<GatewayGroup> = serde_json::from_value(value).expect("an unknown state");
+        assert_eq!(
+            groups[0].destinations[0].state,
+            Some(DestinationState::Other)
+        );
     }
 
     #[tokio::test]

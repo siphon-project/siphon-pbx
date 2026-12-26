@@ -88,6 +88,10 @@ pub async fn registrations(
 pub enum TrunkHealthState {
     /// At least one of the trunk's destinations answers its probes.
     Healthy,
+    /// siphon-sip built the trunk's destinations, none answers yet and at least one has not had a probe
+    /// answer since it was built: a trunk just saved, or any trunk just after siphon-sip started, until its
+    /// first probe round trip. A destination that never answers goes down on its first failed probe.
+    Checking,
     /// siphon-sip built the trunk's destinations and none of them answers.
     Down,
     /// siphon-sip has no destination for the trunk although it serves the trunk as a carrier, which is
@@ -130,6 +134,8 @@ fn health_of(trunk_id: TrunkId, direction: Direction, group: Option<&GatewayGrou
                 TrunkHealthState::NoAddress
             } else if group.up > 0 {
                 TrunkHealthState::Healthy
+            } else if group.awaiting_first_probe() {
+                TrunkHealthState::Checking
             } else {
                 TrunkHealthState::Down
             };
@@ -364,7 +370,7 @@ pub async fn operator_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use siphon_pbx_core::system::sip_admin::GatewayDestination;
+    use siphon_pbx_core::system::sip_admin::{DestinationState, GatewayDestination};
 
     fn group(up: u32, total: u32, missed: u32) -> GatewayGroup {
         GatewayGroup {
@@ -377,6 +383,7 @@ mod tests {
                     uri: "sip:carrier.test:5060".to_owned(),
                     healthy: up > 0,
                     checks_missed: missed,
+                    state: None,
                 })
                 .collect(),
         }
@@ -404,6 +411,30 @@ mod tests {
         assert_eq!(down.state, TrunkHealthState::Down);
         assert_eq!(down.checks_missed, Some(2));
         assert_eq!(down.failure_threshold, Some(3));
+    }
+
+    #[test]
+    fn a_group_none_of_whose_destinations_has_answered_a_probe_yet_is_checking_not_down() {
+        let mut waiting = group(0, 2, 0);
+        waiting.destinations[0].state = Some(DestinationState::Unknown);
+        waiting.destinations[1].state = Some(DestinationState::Down);
+        assert_eq!(
+            state_of(Direction::Both, Some(&waiting)),
+            TrunkHealthState::Checking
+        );
+        // Positive control: once the last unknown destination has failed its first probe the trunk is down.
+        waiting.destinations[0].state = Some(DestinationState::Down);
+        assert_eq!(
+            state_of(Direction::Both, Some(&waiting)),
+            TrunkHealthState::Down
+        );
+        // And a destination that answers makes it healthy whatever the others are.
+        let mut answering = group(1, 2, 0);
+        answering.destinations[1].state = Some(DestinationState::Unknown);
+        assert_eq!(
+            state_of(Direction::Outbound, Some(&answering)),
+            TrunkHealthState::Healthy
+        );
     }
 
     #[test]

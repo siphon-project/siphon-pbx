@@ -60,6 +60,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   siphon-sip release that joins a WebRTC leg.
 - **siphon-sip 1.28.0.** Adds optional OAuth2 client credentials for its HTTP gateway and registrant sources;
   siphon-pbx does not configure them, so nothing changes in behaviour.
+- **siphon-sip 1.30.0.** A trunk's carrier is no longer taken as up before it has answered a probe: a new trunk, or
+  any trunk just after siphon-sip starts, is used only when no other destination of the trunk answers, and one that
+  never answers goes down on its first failed probe instead of after about 90 seconds. Trunk health reads such a
+  trunk as `checking` (the Trunks page says so) rather than `down` until its first probe round trip. 1.29.0's LCR
+  additions are not configured by siphon-pbx.
 
 ### Fixed
 
