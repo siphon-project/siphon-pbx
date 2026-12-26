@@ -68,6 +68,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **siphon-rtp 1.11.0.** A DTMF burst no longer shifts the audio timestamps after it, and a prompt toward one party
   of a bot's call no longer cuts the other party's audio to the bot and the recording. Its new takeover of either
   party is not used by siphon-pbx yet.
+- **siphon-rtp 1.11.1.** Ending a lawful interception while a capture runs on the same call no longer hangs every
+  interception on the node, and stopping a prompt whose download was cancelled no longer reports an error.
 
 ### Fixed
 
