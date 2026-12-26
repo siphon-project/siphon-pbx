@@ -8,6 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A program can follow calls and queues as they happen.** `GET /api/v1/calls/events` with an organisation API token
+  is a server-sent events stream: `call.started`, `call.ringing`, `call.answered`, `call.ended`, `queue.entered`,
+  `queue.offered`, `queue.answered` and `queue.left`, each with the call's id (the detail record's), the SIP Call-ID, the
+  queue and the extension or voice bot, so a desktop app can pop up the caller when an agent's phone rings. Events are
+  logged by whichever node carries the call into one table (`call_events`, migration 0170) that every node reads, so
+  the order is the same on all of them, and kept 24 hours. A client resumes from the last `id` with `Last-Event-ID` or
+  `?after=`; one that waited past retention gets `410 cursor_expired`. A new scope, `calls:events`, token only, with the
+  contracting migration that admits it, as 0152 was. An organisation may hold 10 streams per node (`429` beyond).
+
 - **A program can read how the queues are doing right now.** `GET /api/v1/queues/status` with an organisation API
   token, and `GET /operator/organisations/{id}/queues/status` with an operator token, give each queue's callers
   waiting, longest wait and agents (`total` and `available`), added up over the cluster, with `partial` when a node

@@ -1643,6 +1643,8 @@ async fn serve(
         single_organisation,
         frame_ancestors: frame_ancestors.into(),
         trusted_proxy,
+        // The poller of the call events log starts with the first stream a program opens on this node.
+        call_event_streams: Arc::default(),
     };
     // The queues ask the cluster which agents are on a call before ringing them; this is what answers, now
     // that the state it reaches the other nodes with exists.

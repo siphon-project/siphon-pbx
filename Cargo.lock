@@ -1927,6 +1927,7 @@ name = "siphon-pbx-api"
 version = "1.0.19"
 dependencies = [
  "axum",
+ "futures-util",
  "jiff",
  "mime_guess",
  "rust-embed",

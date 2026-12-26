@@ -17,6 +17,7 @@ postgres-tests = ["siphon-pbx-core/postgres-tests"]
 
 [dependencies]
 axum.workspace = true
+futures-util.workspace = true
 jiff.workspace = true
 mime_guess.workspace = true
 rust-embed.workspace = true

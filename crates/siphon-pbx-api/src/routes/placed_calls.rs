@@ -63,7 +63,7 @@ pub struct TokenRoute {
 const REQUIRED_SCOPE: Scope = Scope::CallsOriginate;
 
 /// Every route at an organisation's hostname that takes an API token: all of them and no session, except the two
-/// translation routes, the call detail records, the prompts, the transfer settings, the queue status, the live calls and the queues' agents, which the console reaches with a session as well.
+/// translation routes, the call detail records, the prompts, the transfer settings, the queue status, the live calls and the queues' agents, which the console reaches with a session as well. The call events stream takes a token only.
 pub const ROUTES: &[TokenRoute] = &[
     TokenRoute {
         method: "POST",
@@ -152,6 +152,12 @@ pub const ROUTES: &[TokenRoute] = &[
         method: "GET",
         path: "/calls/live",
         scope: Scope::CallsLive,
+    },
+    // A token and nothing else, the console reads `/calls/live`: see `call_events::FollowingCalls`.
+    TokenRoute {
+        method: "GET",
+        path: "/calls/events",
+        scope: Scope::CallsEvents,
     },
     // These two also take a session in the queues section: see `queue_agents::ManagingAgents`.
     TokenRoute {

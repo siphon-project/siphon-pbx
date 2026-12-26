@@ -56897,6 +56897,109 @@ async fn call_events_keep_sequence_order_across_concurrent_appends() {
 }
 
 #[tokio::test]
+async fn reading_every_organisations_events_names_the_owner_of_each_and_pages_in_order() {
+    use siphon_pbx_core::call_events::{self, CallEventKind};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let other = a_second_organisation(database).await;
+    let now = jiff::Timestamp::now();
+    call_events::append_batch(
+        database,
+        &[
+            a_call_event(
+                &tenant,
+                "a@example.invalid",
+                now,
+                CallEventKind::CallStarted,
+            ),
+            a_call_event(&other, "b@example.invalid", now, CallEventKind::CallStarted),
+            a_call_event(&tenant, "c@example.invalid", now, CallEventKind::CallEnded),
+        ],
+    )
+    .await
+    .expect("append");
+    let connection = database.get().await.expect("connection");
+    let first = call_events::read_all_after(&*connection, None, 2)
+        .await
+        .expect("read");
+    assert_eq!(first.events.len(), 2);
+    assert!(first.more);
+    assert_eq!(first.events[0].tenant, tenant);
+    assert_eq!(first.events[1].tenant, other);
+    let rest = call_events::read_all_after(&*connection, Some(&first.events[1].cursor), 2)
+        .await
+        .expect("read");
+    assert_eq!(rest.events.len(), 1);
+    assert!(!rest.more);
+    assert_eq!(rest.events[0].tenant, tenant);
+    assert_eq!(rest.events[0].event.sip_call_id, "c@example.invalid");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_newest_committed_cursor_follows_the_visible_log_and_not_a_sequence_value_still_to_commit()
+ {
+    use siphon_pbx_core::call_events::{self, CallEventKind};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let connection = database.get().await.expect("connection");
+    assert_eq!(
+        call_events::newest_committed_cursor(&*connection)
+            .await
+            .expect("newest"),
+        None,
+        "an empty log has none"
+    );
+    let now = jiff::Timestamp::now();
+    let sequences = call_events::append_batch(
+        database,
+        &[a_call_event(
+            &tenant,
+            "a@example.invalid",
+            now,
+            CallEventKind::CallStarted,
+        )],
+    )
+    .await
+    .expect("append");
+    let newest = call_events::newest_committed_cursor(&*connection)
+        .await
+        .expect("newest")
+        .expect("one event");
+    let page = call_events::read_all_after(&*connection, None, 10)
+        .await
+        .expect("read");
+    assert_eq!(newest, page.events[0].cursor);
+    assert_eq!(sequences.len(), 1);
+    // An event whose transaction has not committed does not move it, though its seq is taken: the positive
+    // control is that the same event moves it once committed.
+    let mut pending = database.get().await.expect("second connection");
+    let transaction = pending.transaction().await.expect("transaction");
+    transaction
+        .execute(
+            "INSERT INTO call_events (tenant_id, at, kind, sip_call_id, data)
+             VALUES ($1::text::uuid, now(), 'call.ended', 'b@example.invalid', '{}'::jsonb)",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("insert");
+    assert_eq!(
+        call_events::newest_committed_cursor(&*connection)
+            .await
+            .expect("newest"),
+        Some(newest)
+    );
+    transaction.commit().await.expect("commit");
+    assert!(
+        call_events::newest_committed_cursor(&*connection)
+            .await
+            .expect("newest")
+            > Some(newest)
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn one_organisation_never_reads_the_events_of_another() {
     use siphon_pbx_core::call_events::{self, CallEventKind};
     let (test, tenant, _) = set_up().await;

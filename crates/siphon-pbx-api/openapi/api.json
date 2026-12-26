@@ -3,7 +3,7 @@
   "info": {
     "title": "siphon-pbx API",
     "version": "1",
-    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call; an operator token with `calls:originate` does the same at `POST /operator/organisations/{id}/calls`) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow), and `POST` and `DELETE /calls/live/{id}/translation` (it switches a live call's translation on and off), and `GET /cdrs` (it pulls its call detail records by cursor), and `GET /queues/status` (it reads how its queues are doing right now), and `GET /calls/live` (it reads the calls that are up), and `GET /queues/{id}/agents` and `PUT /queues/{id}/agents/{number}` (it reads who is logged in to a queue, and logs them in and out). They are on the organisation's own hostname and take an organisation API token with the `calls:originate`, `calls:web`, `calls:translate`, `cdrs:read`, `queues:read`, `calls:live` or `queues:agents` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
+    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call; an operator token with `calls:originate` does the same at `POST /operator/organisations/{id}/calls`) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow), and `POST` and `DELETE /calls/live/{id}/translation` (it switches a live call's translation on and off), and `GET /cdrs` (it pulls its call detail records by cursor), and `GET /queues/status` (it reads how its queues are doing right now), and `GET /calls/live` (it reads the calls that are up), and `GET /calls/events` (it follows its calls and queues as a server-sent events stream), and `GET /queues/{id}/agents` and `PUT /queues/{id}/agents/{number}` (it reads who is logged in to a queue, and logs them in and out). They are on the organisation's own hostname and take an organisation API token with the `calls:originate`, `calls:web`, `calls:translate`, `cdrs:read`, `queues:read`, `calls:live`, `calls:events` or `queues:agents` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
   },
   "servers": [
     {
@@ -8906,6 +8906,208 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/calls/events": {
+      "get": {
+        "summary": "Follow the organisation's calls and queues as they happen",
+        "tags": [
+          "calls"
+        ],
+        "operationId": "get_calls_events",
+        "description": "A server-sent events stream (`text/event-stream`) of what happens to the organisation's calls: `call.started`, `call.ringing`, `call.answered`, `call.ended`, `queue.entered`, `queue.offered`, `queue.answered` and `queue.left`. Each event has the cursor as its SSE `id`, its type as the SSE `event`, and as `data` a JSON object with `id` (the cursor again), `type`, `at`, `call_id` (the id of the call's detail record, or null), `sip_call_id`, `external_ref` (or null) and the fields of its type: `extension` on `call.ringing` and `call.answered`; `queue` (`id`, `name`) on every queue event, with `agent` (`{\"extension\"}` or `{\"voice_bot\"}`) on `queue.offered` and `queue.answered` and `reason` (`abandoned`, `timeout`, `failover` or `breakout`) on `queue.left`. Without `Last-Event-ID` or `after` the stream starts at the newest event there is now. To carry on after a lost connection, send the `id` of the last event received as `Last-Event-ID` (what a browser's `EventSource` does by itself) or as `after`; the header wins when both are sent. Events are kept for 24 hours. A comment line is sent every 15 seconds so a proxy does not close an idle stream. An organisation may have 10 streams open on a node. The route takes an API token only, never a console session.",
+        "security": [
+          {
+            "apiToken": [
+              "calls:events"
+            ]
+          }
+        ],
+        "servers": [
+          {
+            "url": "/api/v1",
+            "description": "The organisation's own hostname, for example https://office.example.com/api/v1, never the operator address."
+          }
+        ],
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "The `id` of the last event received: the stream sends the events after it. Ignored when `Last-Event-ID` is sent.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "description": "The `id` of the last event received, as `EventSource` sends it on reconnecting.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The stream, which stays open until the client closes it.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid_cursor`: the id is not one this stream gave out.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "invalid_cursor"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "`forbidden`: a request from a browser. `insufficient_scope`: the token lacks `calls:events`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "forbidden",
+                            "insufficient_scope"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`cursor_expired`: events after that id are no longer kept, so the stream would miss some. Read `GET /calls/live` and follow the stream from now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "cursor_expired"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`too_many_streams`: the organisation already has 10 streams open on this node. `Retry-After` says when to try again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "too_many_streams"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"

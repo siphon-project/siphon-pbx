@@ -226,16 +226,38 @@ pub async fn read_after(
     after: Option<&Cursor>,
     limit: i64,
 ) -> Result<Page> {
+    read_page(client, Some(tenant), after, limit).await
+}
+
+/// Every organisation's events after `after`, at most `limit`, in `seq` order: what a node's one poller reads
+/// and hands to the streams of every organisation connected to it. Skips nothing, for the reason
+/// [`read_after`] gives.
+pub async fn read_all_after(
+    client: &impl GenericClient,
+    after: Option<&Cursor>,
+    limit: i64,
+) -> Result<Page> {
+    read_page(client, None, after, limit).await
+}
+
+/// One page of the log, of `tenant`'s events or, for `None`, of everyone's.
+async fn read_page(
+    client: &impl GenericClient,
+    tenant: Option<&TenantId>,
+    after: Option<&Cursor>,
+    limit: i64,
+) -> Result<Page> {
     let limit = limit.clamp(1, MAX_PAGE);
     let after = after.map(Cursor::seq).unwrap_or(0);
+    let tenant_filter = tenant.map(TenantId::as_str);
     let rows = client
         .query(
-            "SELECT seq, at, kind, call_id, sip_call_id, external_ref, data::text
+            "SELECT seq, at, kind, call_id, sip_call_id, external_ref, data::text, tenant_id::text
              FROM call_events
-             WHERE tenant_id = $1::text::uuid AND seq > $2
+             WHERE ($1::text IS NULL OR tenant_id = $1::text::uuid) AND seq > $2
              ORDER BY seq
              LIMIT $3",
-            &[&tenant.as_str(), &after, &(limit + 1)],
+            &[&tenant_filter, &after, &(limit + 1)],
         )
         .await?;
     let more = i64::try_from(rows.len()).is_ok_and(|rows| rows > limit);
@@ -246,9 +268,10 @@ pub async fn read_after(
     {
         let kind: String = row.get(2);
         let data: String = row.get(6);
+        let owner: String = row.get(7);
         events.push(StoredEvent {
             cursor: Cursor::after(row.get(0)),
-            tenant: tenant.clone(),
+            tenant: TenantId::new(owner),
             event: CallEvent {
                 at: time::timestamp(row.get(1))?,
                 call_id: row.get(3),
@@ -272,6 +295,20 @@ pub async fn newest_cursor(client: &impl GenericClient) -> Result<Option<Cursor>
             "SELECT pg_sequence_last_value(pg_get_serial_sequence('call_events', 'seq')::regclass)",
             &[],
         )
+        .await?;
+    Ok(row.get::<_, Option<i64>>(0).map(Cursor::after))
+}
+
+/// The cursor after the newest event that is visible now, `None` when the log holds none. Where a stream that
+/// asks for "from now on" starts, and where a node's poller starts reading.
+///
+/// Unlike [`newest_cursor`] this never names an event that is still to commit: an append holds its `seq` for the
+/// whole of its transaction, and a reader that started after that `seq` would never see the event. Every
+/// event that commits later has a higher `seq` than any visible now, which is the commit-order invariant of
+/// [`append_batch`].
+pub async fn newest_committed_cursor(client: &impl GenericClient) -> Result<Option<Cursor>> {
+    let row = client
+        .query_one("SELECT max(seq) FROM call_events", &[])
         .await?;
     Ok(row.get::<_, Option<i64>>(0).map(Cursor::after))
 }

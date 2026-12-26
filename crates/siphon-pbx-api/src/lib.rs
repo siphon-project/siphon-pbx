@@ -11,6 +11,7 @@
 //! where its users work. A route belongs to one kind of site and is not found on the other, and a
 //! host that is neither is answered only with its status.
 
+mod call_event_stream;
 mod certificates;
 mod client_address;
 mod cluster_busy;
@@ -58,6 +59,9 @@ use siphon_pbx_core::message_waiting;
 use siphon_pbx_core::prompts::MAX_PROMPT_BYTES;
 use siphon_pbx_core::seal::MasterKey;
 
+pub use call_event_stream::{
+    BUFFERED_EVENTS, CallEventStreams, POLL_INTERVAL, STREAMS_PER_ORGANISATION,
+};
 pub use client_address::{ClientAddress, FORWARDED_FOR, client_address};
 pub use cluster_busy::ClusterBusyView;
 pub use cluster_calls::{Clock, DeadPeers, monotonic_clock};
@@ -310,6 +314,9 @@ pub struct AppState {
     /// request is the user its identity headers name, if the proxy sent it, and 401 otherwise, and no session
     /// cookie is read or set (see `trusted_proxy`). `None`, as it is by default, sign-in is as it always was.
     pub trusted_proxy: Option<Arc<siphon_pbx_core::trusted_proxy::TrustedProxy>>,
+    /// The poller of the call events log and the streams of `GET /calls/events` open on this node. The poller
+    /// runs only while a stream is open.
+    pub call_event_streams: Arc<CallEventStreams>,
 }
 
 /// The voice session routes a bot fetches its brief from and reports to. See the comment where
@@ -1709,6 +1716,8 @@ pub fn router(state: AppState) -> Router {
         )
         // Before `/calls/{id}` in reading order only: a literal segment wins over a parameter in the router.
         .route("/calls/live", get(routes::live_calls::list))
+        // The same events as they happen, as a server-sent events stream, for a token with `calls:events`.
+        .route("/calls/events", get(routes::call_events::stream))
         .route(
             "/calls/live/{id}/hang-up",
             post(routes::live_calls::hang_up),
