@@ -530,7 +530,7 @@ pub trait CallControl: Send + Sync + 'static {
     /// The bot's own audio settings go with the profile, as on [`Self::answer_with_bot`].
     fn attach_bot(&self, caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_>;
     /// Give the bot at `ws_uri` the place of one party of an answered, bridged two-party call, leaving the
-    /// other party on the call: `stream_start {mode: "bridge", party}` (siphon-sip 1.26.0, siphon-rtp 1.10.0).
+    /// other party on the call: `stream_start {mode: "bridge", party}` (siphon-sip 1.31.0, siphon-rtp 1.11.0).
     ///
     /// The takeover a listener asks for. `origin` is where the replaced party came from, which picks the media
     /// profile exactly as it does for [`Self::attach_bot`], so a bot that takes a party over hears the call the
@@ -545,7 +545,7 @@ pub trait CallControl: Send + Sync + 'static {
     ) -> VerbFuture<'_>;
     /// Put the bot at `ws_uri` into an answered, bridged two-party call without taking either party off it:
     /// `stream_start {mode: "join"}` with `whisper_to` when the bot is to be heard by one party only
-    /// (siphon-sip 1.26.0, siphon-rtp 1.11.0). Absent, both parties hear it and it hears both.
+    /// (siphon-sip 1.31.0, siphon-rtp 1.12.0). Absent, both parties hear it and it hears both.
     ///
     /// The profile and the bot's own settings go as they do for [`Self::attach_bot`]. [`Self::end_join`] ends
     /// it, with no re-INVITE.

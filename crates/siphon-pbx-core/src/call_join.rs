@@ -58,7 +58,8 @@ pub enum JoinParty {
 }
 
 impl JoinParty {
-    /// The word the control plane takes for `party`.
+    /// The PBX's word for the party, in the API, the call's path and the bot's brief. The control plane's
+    /// is `offerer` or `answerer`, which the live adapter maps it to.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Caller => "caller",

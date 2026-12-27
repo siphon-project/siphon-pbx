@@ -18,9 +18,9 @@ use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
 use crate::control::{
-    BotLeg, CallControl, CallerOrigin, HoldSource, ImsLeg, NodeLeg, OutboundLeg, PresentedCaller, RecordedSide,
-    RecordingFuture, RecordingKind, RingTarget, SourcePlacement, TeamsCaller, TeamsHop, TeamsLeg,
-    TeeShape, VerbError, VerbFuture, WhenAnswered,
+    BotLeg, CallControl, CallerOrigin, HoldSource, ImsLeg, NodeLeg, OutboundLeg, PresentedCaller,
+    RecordedSide, RecordingFuture, RecordingKind, RingTarget, SourcePlacement, TeamsCaller,
+    TeamsHop, TeamsLeg, TeeShape, VerbError, VerbFuture, WhenAnswered,
 };
 use crate::legs::{Branch, BranchEnd};
 use siphon_pbx_core::call_join::JoinParty;
@@ -460,11 +460,39 @@ impl CallControl for LiveCall {
                 media_flags = %arguments.get("media_flags").unwrap_or(&serde_json::Value::Null),
                 "handing one party of the call to a voice bot a listener brought in"
             );
-            self.call
+            let reply = self
+                .call
                 .command("stream_start", arguments)
                 .await
-                .map(|_reply| ())
-                .map_err(verb_error)
+                .map_err(verb_error)?;
+            let Some(took) = took_another_party(&reply, party) else {
+                return Ok(());
+            };
+            // The bot holds a party the listener did not ask for: give it back rather than leave the wrong
+            // person talking to a bot, and refuse the join so the listener hears why.
+            tracing::error!(
+                asked = engine_party(party),
+                took = %took,
+                %reply,
+                "siphon-sip took a different party than the take-over asked for; giving it back"
+            );
+            if let Err(error) = self
+                .call
+                .command("stream_stop", serde_json::json!({ "mode": "bridge" }))
+                .await
+            {
+                tracing::error!(
+                    %error,
+                    "the bot that took the wrong party could not be detached; it holds the call until it lets go"
+                );
+            }
+            Err(VerbError::Refused {
+                code: "InvalidState".to_owned(),
+                message: format!(
+                    "the media engine took {took} for a take-over of the {}",
+                    engine_party(party)
+                ),
+            })
         })
     }
 
@@ -1039,6 +1067,10 @@ fn bridge_ended(reason: &str) -> Option<CallInput> {
                 "server_closed" => "the bot closed its connection".to_owned(),
                 "server_stopped" => "the bot stopped the stream".to_owned(),
                 "transport_error" => "the connection to the bot failed".to_owned(),
+                // siphon-sip 1.31.0: a standby took the call over and restored it as two parties, without
+                // the bot. The call goes on, so the flow or the listener's join hears it like any bot that
+                // went away.
+                "restored" => "the call was restored without the bot".to_owned(),
                 unknown => format!("the bot's connection ended ({unknown})"),
             },
         }),
@@ -1664,8 +1696,35 @@ fn with_joined(
     arguments
 }
 
+/// The engine's word for a party of a two-party call, for `party` and `whisper_to`: the caller is the
+/// `offerer`, the call's first leg (siphon-sip's `from_tag` leg), and the callee the `answerer`.
+///
+/// **Never the PBX's own words on the wire**: siphon-sip 1.31.0 refuses any other value `bad_request`
+/// (before 1.31.0 it ignored `party` and took the offerer whatever was asked). The API, the path and the
+/// bot's brief keep `caller` and `callee`, which is what an integrator and a bot reason in.
+fn engine_party(party: JoinParty) -> &'static str {
+    match party {
+        JoinParty::Caller => "offerer",
+        JoinParty::Callee => "answerer",
+    }
+}
+
+/// The party a take-over's `stream_start` reply says the bot took, when it is not the one asked for: `None` when
+/// the reply names `party` as asked.
+///
+/// siphon-sip 1.31.0 answers a takeover `{channel, state: "bridged", party}`. A reply naming another party, or
+/// none, is an engine that did not honour `party` (before 1.31.0 it ignored the argument and took the offerer
+/// whatever was asked), so it is never taken as done.
+fn took_another_party(reply: &serde_json::Value, asked: JoinParty) -> Option<String> {
+    match reply.get("party").and_then(serde_json::Value::as_str) {
+        Some(took) if took == engine_party(asked) => None,
+        Some(took) => Some(format!("the {took}")),
+        None => Some("a party it did not name".to_owned()),
+    }
+}
+
 /// The `stream_start` arguments that give one party of a bridged call to a listener's bot: the bridge a
-/// takeover has always been, with `party` naming which of the two it replaces (siphon-sip 1.26.0).
+/// takeover has always been, with `party` naming which of the two it replaces (siphon-sip 1.31.0).
 ///
 /// **`party` is always sent, `caller` included**, so what the listener asked for is what the engine is told
 /// rather than what its default happens to be.
@@ -1676,7 +1735,7 @@ fn take_over_arguments(
     ws_uri: &str,
 ) -> serde_json::Value {
     let mut arguments = bot_bridge_arguments(origin, bot.media, ws_uri);
-    arguments["party"] = party.as_str().into();
+    arguments["party"] = engine_party(party).into();
     with_joined(
         with_resumed(
             with_media_flags(arguments, "stream_start", bot),
@@ -1701,7 +1760,7 @@ fn join_arguments(
         "profile": bot_profile(origin, bot.media),
     });
     if let Some(party) = whisper_to {
-        arguments["whisper_to"] = party.as_str().into();
+        arguments["whisper_to"] = engine_party(party).into();
     }
     with_joined(
         with_resumed(
@@ -1724,13 +1783,13 @@ fn hold_party_arguments(party: JoinParty, source: &HoldSource) -> serde_json::Va
         HoldSource::File(path) => looping_play_arguments(path),
         HoldSource::Tone(tone) => looping_tone_arguments(tone),
     };
-    arguments["party"] = party.as_str().into();
+    arguments["party"] = engine_party(party).into();
     arguments
 }
 
 /// The `stop` arguments that stop a playback to one party only.
 fn release_party_arguments(party: JoinParty) -> serde_json::Value {
-    serde_json::json!({ "party": party.as_str() })
+    serde_json::json!({ "party": engine_party(party) })
 }
 
 /// A bot hand-over's arguments with siphon-sip's per-call `media_flags` beside the `profile`: exactly the
@@ -3741,12 +3800,16 @@ mod tests {
         }
     }
 
-    /// **The exact JSON siphon-sip 1.26.0 is sent**, as text against literals: the names are the agreed ones
-    /// (`party` on the bridge) and a field that is not in the contract is a field the engine may refuse.
+    /// **The exact JSON siphon-sip 1.31.0 is sent**, as text against literals: the names are the agreed ones
+    /// (`party` on the bridge, `offerer` or `answerer`) and a field that is not in the contract is a field the
+    /// engine refuses. The bot's own metadata keeps the PBX's words.
     #[test]
     fn a_take_over_sends_the_bridge_with_the_party_it_replaces_and_why_in_the_metadata() {
         use siphon_pbx_core::call_join::JoinMode;
-        for party in [JoinParty::Caller, JoinParty::Callee] {
+        for (party, wire, ours) in [
+            (JoinParty::Caller, "offerer", "caller"),
+            (JoinParty::Callee, "answerer", "callee"),
+        ] {
             let sent = take_over_arguments(
                 party,
                 CallerOrigin::RegisteredPhone,
@@ -3761,10 +3824,10 @@ mod tests {
                     "ws_uri": "wss://bot.test/c",
                     "mode": "bridge",
                     "profile": profile,
-                    "party": party.as_str(),
+                    "party": wire,
                     "metadata": {"joined": {
                         "mode": "take_over",
-                        "party": party.as_str(),
+                        "party": ours,
                         "reason": "keyword heard"
                     }}
                 })
@@ -3795,7 +3858,10 @@ mod tests {
         );
         assert!(three_way.get("whisper_to").is_none(), "{three_way}");
         // The whisper, to each party.
-        for party in [JoinParty::Caller, JoinParty::Callee] {
+        for (party, wire, ours) in [
+            (JoinParty::Caller, "offerer", "caller"),
+            (JoinParty::Callee, "answerer", "callee"),
+        ] {
             let whisper = join_arguments(
                 Some(party),
                 origin,
@@ -3808,10 +3874,10 @@ mod tests {
                     "ws_uri": "wss://bot.test/c",
                     "mode": "join",
                     "profile": profile,
-                    "whisper_to": party.as_str(),
+                    "whisper_to": wire,
                     "metadata": {"joined": {
                         "mode": "whisper",
-                        "party": party.as_str(),
+                        "party": ours,
                         "reason": "keyword heard"
                     }}
                 })
@@ -3864,21 +3930,49 @@ mod tests {
     }
 
     #[test]
+    fn a_take_over_is_done_only_when_the_engine_names_the_party_it_was_asked_for() {
+        use serde_json::json;
+        let bridged = |party: &str| json!({"channel": "c1", "state": "bridged", "party": party});
+        // The positive controls: each party, named back as asked.
+        assert_eq!(
+            took_another_party(&bridged("offerer"), JoinParty::Caller),
+            None
+        );
+        assert_eq!(
+            took_another_party(&bridged("answerer"), JoinParty::Callee),
+            None
+        );
+        // The other party, and a reply that names none (an engine that ignored `party`), are not done.
+        assert_eq!(
+            took_another_party(&bridged("offerer"), JoinParty::Callee).as_deref(),
+            Some("the offerer")
+        );
+        assert_eq!(
+            took_another_party(
+                &json!({"channel": "c1", "state": "bridged"}),
+                JoinParty::Caller
+            )
+            .as_deref(),
+            Some("a party it did not name")
+        );
+    }
+
+    #[test]
     fn hold_music_to_one_party_is_the_endless_play_with_the_party_named() {
         assert_eq!(
             hold_party_arguments(
                 JoinParty::Callee,
                 &HoldSource::File("/prompts/hold.wav".into())
             ),
-            serde_json::json!({"file": "/prompts/hold.wav", "repeat": "inf", "party": "callee"})
+            serde_json::json!({"file": "/prompts/hold.wav", "repeat": "inf", "party": "answerer"})
         );
         assert_eq!(
             hold_party_arguments(JoinParty::Caller, &HoldSource::Tone("ringback_eu".into())),
-            serde_json::json!({"tone": "ringback_eu", "repeat": "inf", "party": "caller"})
+            serde_json::json!({"tone": "ringback_eu", "repeat": "inf", "party": "offerer"})
         );
         assert_eq!(
             release_party_arguments(JoinParty::Callee),
-            serde_json::json!({"party": "callee"})
+            serde_json::json!({"party": "answerer"})
         );
     }
 
@@ -4953,12 +5047,20 @@ mod tests {
             None,
             "the call's own end is already on its way"
         );
-        for reason in ["server_closed", "server_stopped", "transport_error"] {
+        for reason in [
+            "server_closed",
+            "server_stopped",
+            "transport_error",
+            "restored",
+        ] {
             let input = bridge_ended(reason).unwrap_or_else(|| panic!("{reason} reaches the flow"));
             let CallInput::VoiceBotGone { reason: said } = input else {
                 panic!("{reason} is the bot going away");
             };
-            assert!(!said.is_empty(), "{reason} says what happened");
+            assert!(
+                !said.contains(&format!("({reason})")),
+                "{reason} is said in words, not as the unknown-reason fallback: {said}"
+            );
         }
         // A reason this build has never heard of still ends the call's audio, so it still reaches the
         // flow rather than being swallowed.

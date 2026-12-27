@@ -7866,10 +7866,12 @@ printf '   (listener streams %s; conversation %s frames, peaks %s)\n' \
   "$(jq -c '.streams[1].peaks' <<<"$listener_saw")"
 
 fi
-if [ -n "${LISTENER_JOIN_E2E:-}" ] && step 2 "a listener brings a voice bot into the call: take over, join and whisper each start, the listener's copy keeps flowing, and the call resumes when the bot lets go"; then
-# **Not enabled in CI, and not yet run**: it runs only with LISTENER_JOIN_E2E set. It needs the stack on siphon-sip 1.26.0 and siphon-rtp 1.10.0 / 1.11.0,
-# which carry the `party` argument, the join mode of `stream_start` and `stream_stop` for it. On an engine without
-# them the join is refused `unsupported` (503) and this step fails there, by name, which is the intended failure.
+if step 2 "a listener brings a voice bot into the call: take over, join and whisper each start, the listener's copy keeps flowing, and the call resumes when the bot lets go"; then
+# Needs siphon-sip 1.31.0 (`party` on the bridge, `mode: join`), siphon-rtp 1.11.0 for a take-over of the callee and
+# 1.12.0 for a join or a whisper. On an engine without them the join is refused `unsupported` (503) and this step
+# fails there, by name. Which party a take-over took is proven by the engine, not by the request: siphon-pbx accepts
+# a take-over only when siphon-sip's reply names the party asked for (`offerer` for the caller, `answerer` for the
+# callee) and refuses it 409 otherwise, so `take_over_callee` starting is the engine saying it took the answerer.
 #
 # One listened-to call per mode. In each, the listener (the stub transcriber) asks for the join on its own
 # session two seconds into the stream that carries both parties, and the bot it names is a second stub bot that
