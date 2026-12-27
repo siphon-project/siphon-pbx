@@ -77,6 +77,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   interception on the node, and stopping a prompt whose download was cancelled no longer reports an error.
 - **siphon-rtp 1.12.0.** Adds a WebSocket bot joining a running call as a third party (join and whisper), which
   siphon-pbx does not use until siphon-sip exposes it.
+- **siphon-sip 1.31.0.** An answer refused while a held call is still being handed back to its bridge is retried
+  instead of failing. Its takeover of either party and its join and whisper modes are not used by siphon-pbx yet.
 
 ### Fixed
 

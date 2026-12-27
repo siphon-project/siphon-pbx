@@ -300,7 +300,7 @@ services:
 
   siphon-sip:
     logging: *logging
-    image: ghcr.io/siphon-project/siphon-sip:1.30.0@sha256:5ffd48ef72e6c7798941e0fe1947404135596293aebf5524c9853b3e1cca10a7
+    image: ghcr.io/siphon-project/siphon-sip:1.31.0@sha256:8887ad6eada68884e27e61a5cadfb4074e0d24f678fbfc94d7efe63bb03a1c0d
     network_mode: "service:telephony-net"
     command: ["--config", "/etc/siphon/pbx/siphon.yaml"]
     environment:
