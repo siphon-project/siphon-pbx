@@ -75,6 +75,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   party is not used by siphon-pbx yet.
 - **siphon-rtp 1.11.1.** Ending a lawful interception while a capture runs on the same call no longer hangs every
   interception on the node, and stopping a prompt whose download was cancelled no longer reports an error.
+- **siphon-rtp 1.12.0.** Adds a WebSocket bot joining a running call as a third party (join and whisper), which
+  siphon-pbx does not use until siphon-sip exposes it.
 
 ### Fixed
 
