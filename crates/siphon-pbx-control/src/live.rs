@@ -1712,9 +1712,12 @@ fn engine_party(party: JoinParty) -> &'static str {
 /// The party a take-over's `stream_start` reply says the bot took, when it is not the one asked for: `None` when
 /// the reply names `party` as asked.
 ///
-/// siphon-sip 1.31.0 answers a takeover `{channel, state: "bridged", party}`. A reply naming another party, or
-/// none, is an engine that did not honour `party` (before 1.31.0 it ignored the argument and took the offerer
-/// whatever was asked), so it is never taken as done.
+/// siphon-sip 1.31.0 answers a takeover `{channel, state: "bridged", party}`, `party` being the one it asked the
+/// engine for (it refuses an answerer up front on an engine without `ws_takeover_party`). A reply naming another
+/// party, or none, is a siphon-sip that did not honour `party` (before 1.31.0 it ignored the argument and took
+/// the offerer whatever was asked), so it is never taken as done. This guards siphon-sip, not the engine: the
+/// engine's own word on the party is `WsBridgeStarted.party`. A join's reply (`state: "joined"`) has no `party`
+/// and is not checked here.
 fn took_another_party(reply: &serde_json::Value, asked: JoinParty) -> Option<String> {
     match reply.get("party").and_then(serde_json::Value::as_str) {
         Some(took) if took == engine_party(asked) => None,
