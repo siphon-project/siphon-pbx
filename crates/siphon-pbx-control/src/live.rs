@@ -1751,6 +1751,13 @@ fn take_over_arguments(
 /// The `stream_start` arguments that put a listener's bot onto a bridged call as a third voice
 /// (`mode: "join"`), or as one that speaks to a single party (`whisper_to`). Absent `whisper_to` is the
 /// three-way join: the field is left out, never sent as `null`.
+///
+/// **A join runs no processing on the bot's uplink**: the bot hears a mono mix of both parties, and
+/// siphon-rtp 1.12.0 refuses a join whose profile asks for echo cancellation, noise suppression or any
+/// `ws_vad*` turn-taking (`ws-takeover-join-profile`) rather than ignore it. So the profile is always the
+/// `raw` one for the caller's origin, which carries the gate, the origin rewrite and the 16 kHz wire and
+/// nothing on the uplink, whatever the bot's own media setting; and of the bot's own settings only
+/// `ws_sample_rate` goes ([`join_media_flags`]). The rest is what the bot is tuned to when it takes a party.
 fn join_arguments(
     whisper_to: Option<JoinParty>,
     origin: CallerOrigin,
@@ -1760,18 +1767,23 @@ fn join_arguments(
     let mut arguments = serde_json::json!({
         "ws_uri": ws_uri,
         "mode": "join",
-        "profile": bot_profile(origin, bot.media),
+        "profile": bot_profile(origin, BotMedia::Raw),
     });
     if let Some(party) = whisper_to {
         arguments["whisper_to"] = engine_party(party).into();
     }
-    with_joined(
-        with_resumed(
-            with_media_flags(arguments, "stream_start", bot),
-            bot.resumed,
-        ),
-        bot.joined.as_ref(),
-    )
+    if let Some(flags) = join_media_flags(bot) {
+        arguments["media_flags"] = serde_json::Value::Object(flags);
+    }
+    with_joined(with_resumed(arguments, bot.resumed), bot.joined.as_ref())
+}
+
+/// The bot's own audio settings a join can carry: its `ws_sample_rate`, if it sets one, and nothing else.
+/// `None` when that leaves nothing, so the verb has no `media_flags` key at all.
+fn join_media_flags(bot: &BotLeg) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let mut flags = bot.audio.media_flags()?;
+    flags.retain(|setting, _| setting == "ws_sample_rate");
+    (!flags.is_empty()).then_some(flags)
 }
 
 /// The `stream_stop` arguments that end a join or a whisper and nothing else: `mode` names it, so a call
@@ -3842,7 +3854,8 @@ mod tests {
     fn a_join_sends_mode_join_with_no_whisper_to_and_a_whisper_names_who_hears_it() {
         use siphon_pbx_core::call_join::JoinMode;
         let origin = CallerOrigin::Elsewhere;
-        let profile = bot_profile(origin, BotMedia::BotTurns);
+        // The raw profile whatever the bot's own setting (the leg is `bot_turns`): a join runs no processing.
+        let profile = "voice_bot_raw";
         // The three-way join: no `whisper_to` key at all, never `null`.
         let three_way = join_arguments(
             None,
@@ -3889,22 +3902,43 @@ mod tests {
     }
 
     #[test]
-    fn a_take_over_and_a_join_carry_the_bots_own_audio_settings_as_media_flags() {
+    fn a_take_over_carries_the_bots_own_audio_settings_and_a_join_only_its_wire_rate() {
         use siphon_pbx_core::call_join::JoinMode;
-        let leg = BotLeg {
+        let tuned = siphon_pbx_core::voice_bot_audio::AudioSettings {
+            echo_cancellation: Some(true),
+            ws_vad: Some(true),
+            ws_sample_rate: Some(24000),
+            ..Default::default()
+        };
+        let tuned_leg = BotLeg {
+            joined: Some(joined_as(JoinMode::Join, None)),
+            ..leg(tuned)
+        };
+        // A take-over is the bot's far side, so every setting goes.
+        assert_eq!(
+            take_over_arguments(
+                JoinParty::Caller,
+                CallerOrigin::Elsewhere,
+                &tuned_leg,
+                "wss://x"
+            )["media_flags"],
+            serde_json::json!({"echo_cancellation": true, "ws_vad": true, "ws_sample_rate": 24000})
+        );
+        // A join takes the wire rate alone: the engine refuses the canceller and the detector on one.
+        let joined = join_arguments(None, CallerOrigin::Elsewhere, &tuned_leg, "wss://x");
+        assert_eq!(
+            joined["media_flags"],
+            serde_json::json!({"ws_sample_rate": 24000})
+        );
+        assert_eq!(joined["profile"], "voice_bot_raw");
+        // A bot tuned only in what a join drops sends no `media_flags` key on a join at all.
+        let echo_only = BotLeg {
             joined: Some(joined_as(JoinMode::Join, None)),
             ..leg(echo_off())
         };
-        for sent in [
-            take_over_arguments(JoinParty::Caller, CallerOrigin::Elsewhere, &leg, "wss://x"),
-            join_arguments(None, CallerOrigin::Elsewhere, &leg, "wss://x"),
-        ] {
-            assert_eq!(
-                sent["media_flags"],
-                serde_json::json!({"echo_cancellation": false}),
-                "{sent}"
-            );
-        }
+        let joined = join_arguments(None, CallerOrigin::RegisteredPhone, &echo_only, "wss://x");
+        assert!(joined.get("media_flags").is_none(), "{joined}");
+        assert_eq!(joined["profile"], "phone_voice_bot_raw");
     }
 
     #[test]

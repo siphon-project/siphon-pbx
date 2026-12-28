@@ -531,6 +531,9 @@ two-party call:
   their own answers with its own.
 - `mode` is `take_over` (the bot replaces one party), `join` (the bot is a third voice both parties hear, and it
   hears both) or `whisper` (the bot speaks to one party only, and hears both).
+  In a `join` or a `whisper` the bot hears a mono mix of both parties, with no echo cancellation, noise
+  suppression or speech detection on it: of the bot's audio settings only its wire rate applies, and the bot
+  takes its own turns. A `take_over` gives the bot the party with the bot's settings, as a Voice bot block does.
 - `party` is `caller` or `callee`. It is **required** for `take_over` (the party the bot replaces), **refused** for
   `join`, and for `whisper` is the party spoken to, the callee (the organisation's own side) when absent.
 - `other_party`, for a `take_over` only (refused for the others): what the party left behind hears while the bot
