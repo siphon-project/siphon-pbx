@@ -7870,8 +7870,9 @@ if step 2 "a listener brings a voice bot into the call: take over, join and whis
 # Needs siphon-sip 1.31.0 (`party` on the bridge, `mode: join`), siphon-rtp 1.11.0 for a take-over of the callee and
 # 1.12.0 for a join or a whisper. On an engine without them the join is refused `unsupported` (503) and this step
 # fails there, by name. siphon-pbx accepts a take-over only when siphon-sip's reply names the party asked for
-# (`offerer` for the caller, `answerer` for the callee) and refuses it 409 otherwise, so `take_over_callee` starting
-# shows siphon-sip passed the answerer on rather than ignoring `party`; the engine's own word is not asserted here.
+# (`offerer` for the caller, `answerer` for the callee), refusing it 409 otherwise, and gives the party back at once
+# when the engine's own start event names another one, noting that as the reason the bot let go. So the bot letting
+# go because it finished, as asserted below, is the engine saying it took the party asked for.
 #
 # One listened-to call per mode. In each, the listener (the stub transcriber) asks for the join on its own
 # session two seconds into the stream that carries both parties, and the bot it names is a second stub bot that
@@ -8006,7 +8007,7 @@ for join_case in take_over_caller take_over_callee join whisper; do
     <<<"$join_record" >/dev/null ||
     fail "the call's path does not say a bot was brought in ($join_case): $(jq -c '[.trace[] | select(.step == "note")]' <<<"$join_record")"
   jq -e --arg bot "$join_bot_id" --arg mode "$join_mode" \
-    '.trace | map(select(.step == "note") | .text) | any(startswith("the voice bot \($bot) a listener brought onto the call let go (\($mode))"))' \
+    '.trace | map(select(.step == "note") | .text) | any(. == "the voice bot \($bot) a listener brought onto the call let go (\($mode)): the bot finished")' \
     <<<"$join_record" >/dev/null ||
     fail "the call's path does not say the bot left ($join_case): $(jq -c '[.trace[] | select(.step == "note") | .text]' <<<"$join_record")"
   jq -e '.trace | any(.node == "onward")' <<<"$join_record" >/dev/null ||

@@ -319,6 +319,81 @@ async fn the_bot_finishing_gives_a_take_over_back_and_stops_the_hold_music() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_take_over_the_engine_says_took_the_other_party_is_given_back_at_once() {
+    // The positive control first: the engine names the party asked for, and the bot keeps it until the call
+    // ends. Without it the check below would pass on a take-over that is always given back.
+    let (request, answer) = asked(
+        BOT_ID,
+        JoinMode::TakeOver,
+        Some(JoinParty::Callee),
+        OtherParty::Hold,
+        "",
+    );
+    let kept = run(a_listened_call_that_connects(vec![
+        request,
+        CallInput::VoiceBotAttached {
+            stream_id: "ws-test-join".to_owned(),
+            sample_rate: 16_000,
+            took: Some(crate::actor::TookParty::Named(JoinParty::Callee)),
+        },
+    ]))
+    .await;
+    started(answer.await.ok());
+    assert_eq!(
+        audio_verbs(&kept),
+        vec!["take_over callee", "hold caller"],
+        "{:?}",
+        kept.verbs
+    );
+
+    // The engine says the bot has the caller where the callee was asked for: detached and the hold music
+    // stopped at once, the path says why, and the call carries on between its two parties.
+    let (request, answer) = asked(
+        BOT_ID,
+        JoinMode::TakeOver,
+        Some(JoinParty::Callee),
+        OtherParty::Hold,
+        "",
+    );
+    let given_back = run(a_listened_call_that_connects(vec![
+        request,
+        CallInput::VoiceBotAttached {
+            stream_id: "ws-test-join".to_owned(),
+            sample_rate: 16_000,
+            took: Some(crate::actor::TookParty::Named(JoinParty::Caller)),
+        },
+    ]))
+    .await;
+    started(answer.await.ok());
+    assert_eq!(
+        audio_verbs(&given_back),
+        vec![
+            "take_over callee",
+            "hold caller",
+            "detach_bot",
+            "release caller"
+        ],
+        "{:?}",
+        given_back.verbs
+    );
+    let [record] = given_back.records.as_slice() else {
+        panic!("one record: {:?}", given_back.records);
+    };
+    assert!(
+        notes(record).iter().any(|note| note.ends_with(
+            "let go (take_over): the media engine gave the bot a party it was not asked for"
+        )),
+        "{:?}",
+        notes(record)
+    );
+    assert_eq!(
+        given_back.summary.ending,
+        Ending::Flow(FlowEnding::Answered)
+    );
+    assert_eq!(given_back.live_voice_sessions, 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_bot_finishing_ends_a_join_and_a_whisper_with_one_stop_and_no_detach() {
     for (mode, party) in [(JoinMode::Join, None), (JoinMode::Whisper, None)] {
         let (request, answer) = asked(BOT_ID, mode, party, OtherParty::Hold, "");

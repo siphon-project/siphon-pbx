@@ -96,6 +96,15 @@ fn join_instructions(plan: JoinPlan, other_party: OtherParty, reason: &str) -> S
     )
 }
 
+/// The party the engine says a take-over's bot took, as the actor reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TookParty {
+    /// A party the engine named: its offerer is the caller and its answerer the callee.
+    Named(JoinParty),
+    /// A word this build does not know, from a newer engine.
+    Unrecognised,
+}
+
 /// What an engine refusal comes to for the listener.
 fn refusal_of(error: &VerbError) -> Option<(JoinRefusal, String)> {
     match error {
@@ -520,6 +529,48 @@ impl Calling<'_> {
     }
 
     /// The bot a listener brought in is gone: its connection closed or failed.
+    /// What the engine took instead, when a listener's take-over is on the call and the engine's start event
+    /// names a party other than the one asked for (or none, or one this build cannot read). `None` for a take-over
+    /// that has the party it asked for, and for anything that is not a take-over.
+    ///
+    /// This is the engine's own word (`WsBridgeStarted.party`, siphon-sip 1.31.0), where the reply the take-over
+    /// was answered with is siphon-sip's: the two are checked separately because each can be wrong alone.
+    pub(super) fn a_take_over_got_another_party(&self, took: Option<TookParty>) -> Option<String> {
+        let joined = self.joined.as_ref()?;
+        if joined.plan.mode != JoinMode::TakeOver {
+            return None;
+        }
+        let asked = joined.plan.party?;
+        match took {
+            Some(TookParty::Named(party)) if party == asked => None,
+            Some(TookParty::Named(party)) => Some(format!("the {}", party.as_str())),
+            Some(TookParty::Unrecognised) => Some("a party this build cannot name".to_owned()),
+            None => Some("a party it did not name".to_owned()),
+        }
+    }
+
+    /// The engine gave the take-over's bot a party it was not asked for: give the call back to its parties at
+    /// once, so nobody is left talking to a bot they were not meant to reach.
+    pub(super) async fn the_engine_gave_another_party(
+        &mut self,
+        took: &str,
+        executor: &mut CallExecutor,
+        services: &Services,
+    ) {
+        tracing::error!(
+            sip_call_id = self.sip_call_id,
+            asked = self
+                .joined
+                .as_ref()
+                .and_then(|joined| joined.plan.party)
+                .map(JoinParty::as_str),
+            took,
+            "the media engine gave a listener's take-over bot a party it was not asked for; giving it back"
+        );
+        self.end_the_join(JoinEnd::WrongParty, executor, services)
+            .await;
+    }
+
     pub(super) async fn the_joined_bot_is_gone(
         &mut self,
         reason: &str,

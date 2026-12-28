@@ -53,6 +53,7 @@ use crate::unroutable::{self, UnroutableCalls};
 mod consult_recording;
 use consult_recording::take_a_source_off;
 mod listener_join;
+pub use listener_join::TookParty;
 mod recording_stop;
 mod translation;
 mod trunk_limits;
@@ -194,6 +195,9 @@ pub enum CallInput {
         stream_id: String,
         /// The rate the wire settled on, which the engine decides and the bot has to follow.
         sample_rate: u32,
+        /// The party the engine says the bot took, on a take-over (siphon-sip 1.31.0 always names it there);
+        /// `None` when the event names none, as for a voice block's bot or a join.
+        took: Option<TookParty>,
     },
     /// The bot went away on a call that is still up, so the caller has no media far side at all.
     VoiceBotGone { reason: String },
@@ -1807,7 +1811,16 @@ pub(crate) async fn run_flow(
                     Some(CallInput::VoiceBotAttached {
                         ref stream_id,
                         sample_rate,
+                        took,
                     }) => {
+                        // A listener's take-over is checked against the engine's own word on the party, not
+                        // only siphon-sip's reply: a bot holding the wrong person is given back at once.
+                        if let Some(wrong) = calling.a_take_over_got_another_party(took) {
+                            calling
+                                .the_engine_gave_another_party(&wrong, &mut executor, services)
+                                .await;
+                            continue;
+                        }
                         tracing::info!(
                             sip_call_id,
                             stream_id,
@@ -13159,6 +13172,7 @@ pub(crate) mod tests {
                 let mut events = vec![CallInput::VoiceBotAttached {
                     stream_id: "ws-test".to_owned(),
                     sample_rate: 16_000,
+                    took: None,
                 }];
                 events.extend(self.bot_events());
                 events
@@ -13201,6 +13215,7 @@ pub(crate) mod tests {
                 let mut events = vec![CallInput::VoiceBotAttached {
                     stream_id: "ws-test-2".to_owned(),
                     sample_rate: 16_000,
+                    took: None,
                 }];
                 events.extend(self.bot_events());
                 events
@@ -13231,7 +13246,7 @@ pub(crate) mod tests {
         ) -> VerbFuture<'_> {
             self.keep_the_brief(&ws_uri);
             self.record(Verb::TakeOverParty(party, origin, bot, ws_uri));
-            self.joined_result()
+            self.joined_result(Some(crate::actor::TookParty::Named(party)))
         }
 
         fn join_bot(
@@ -13243,7 +13258,7 @@ pub(crate) mod tests {
         ) -> VerbFuture<'_> {
             self.keep_the_brief(&ws_uri);
             self.record(Verb::JoinBot(whisper_to, origin, bot, ws_uri));
-            self.joined_result()
+            self.joined_result(None)
         }
 
         fn end_join(&self) -> VerbFuture<'_> {
@@ -13425,12 +13440,15 @@ pub(crate) mod tests {
     impl FakeControl {
         /// What bringing a listener's bot onto the call settles to: its scripted answer, and once it is on, the
         /// events the plan says follow (its reports, its connection closing).
-        fn joined_result(&self) -> VerbFuture<'_> {
+        ///
+        /// `took` is the party the engine names in its start event: a take-over's, `None` for a join.
+        fn joined_result(&self, took: Option<crate::actor::TookParty>) -> VerbFuture<'_> {
             let result = self.join.clone();
             let follow = if result.is_ok() {
                 let mut events = vec![CallInput::VoiceBotAttached {
                     stream_id: "ws-test-join".to_owned(),
                     sample_rate: 16_000,
+                    took,
                 }];
                 events.extend(
                     self.after_join

@@ -23,7 +23,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   pickup in the way, or the engine's `invalid_state`), `422` for a bad body or a bot the organisation cannot
   reach, `503` for an engine without joining, `410` when the call ended; a refusal leaves the call as it was.
   A take-over gives the other party hold music and both end when the bot hangs up or fails, which resumes the
-  call and never ends it. The listener's copy and the recording keep running throughout (unlike a voice block's
+  call and never ends it; it is also given back at once if the media engine says the bot took a party other than
+  the one asked for. The listener's copy and the recording keep running throughout (unlike a voice block's
   bot, a join does not stand the Listen copy down). A join or a whisper hears a mono mix of both parties with no
   echo cancellation, noise suppression or speech detection (of the bot's audio settings only its wire rate
   applies). Only a listener's token may ask (`403 not_a_listener` otherwise). The call's path records when the

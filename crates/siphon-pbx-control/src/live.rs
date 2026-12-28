@@ -1059,6 +1059,20 @@ pub(crate) fn refer_settled(completed: bool, outcome: &TransferOutcomePayload) -
     CallInput::ReferSettled { verdict, reason }
 }
 
+/// The engine's word for the party a bot took, as the actor reads it: the offerer is the caller, the answerer
+/// the callee (the inverse of `engine_party`).
+fn took_party(
+    party: siphon_control_client::proto::ws_bridge::BridgeParty,
+) -> crate::actor::TookParty {
+    use crate::actor::TookParty;
+    use siphon_control_client::proto::ws_bridge::BridgeParty;
+    match party {
+        BridgeParty::Offerer => TookParty::Named(JoinParty::Caller),
+        BridgeParty::Answerer => TookParty::Named(JoinParty::Callee),
+        _ => TookParty::Unrecognised,
+    }
+}
+
 fn bridge_ended(reason: &str) -> Option<CallInput> {
     match reason {
         "detached" | "call_ended" => None,
@@ -1333,6 +1347,7 @@ pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
                 .map(|bridge| CallInput::VoiceBotAttached {
                     stream_id: bridge.stream_id,
                     sample_rate: bridge.sample_rate,
+                    took: bridge.party.map(took_party),
                 })
         }
         SipEvent::WsBridgeEnded => event
@@ -1716,9 +1731,9 @@ fn engine_party(party: JoinParty) -> &'static str {
 /// siphon-sip 1.31.0 answers a takeover `{channel, state: "bridged", party}`, `party` being the one it asked the
 /// engine for (it refuses an answerer up front on an engine without `ws_takeover_party`). A reply naming another
 /// party, or none, is a siphon-sip that did not honour `party` (before 1.31.0 it ignored the argument and took
-/// the offerer whatever was asked), so it is never taken as done. This guards siphon-sip, not the engine: the
-/// engine's own word on the party is `WsBridgeStarted.party`. A join's reply (`state: "joined"`) has no `party`
-/// and is not checked here.
+/// the offerer whatever was asked), so it is never taken as done. This guards siphon-sip; the engine's own word,
+/// `WsBridgeStarted.party`, is checked by the actor when it arrives (`took_party`). A join's reply
+/// (`state: "joined"`) has no `party` and is not checked here.
 fn took_another_party(reply: &serde_json::Value, asked: JoinParty) -> Option<String> {
     match reply.get("party").and_then(serde_json::Value::as_str) {
         Some(took) if took == engine_party(asked) => None,
@@ -5069,6 +5084,28 @@ mod tests {
                 None,
                 "{name} must mean nothing to the flow, not an end and not a failure"
             );
+        }
+    }
+
+    #[test]
+    fn the_engines_offerer_is_the_caller_and_its_answerer_the_callee() {
+        use crate::actor::TookParty;
+        use siphon_control_client::proto::ws_bridge::BridgeParty;
+        assert_eq!(
+            took_party(BridgeParty::Offerer),
+            TookParty::Named(JoinParty::Caller)
+        );
+        assert_eq!(
+            took_party(BridgeParty::Answerer),
+            TookParty::Named(JoinParty::Callee)
+        );
+        assert_eq!(took_party(BridgeParty::Unknown), TookParty::Unrecognised);
+        // The inverse of what a take-over sends, so the word sent and the word read back are one mapping.
+        for party in [JoinParty::Caller, JoinParty::Callee] {
+            let read_back: BridgeParty =
+                serde_json::from_value(serde_json::json!(engine_party(party)))
+                    .expect("the engine's word");
+            assert_eq!(took_party(read_back), TookParty::Named(party));
         }
     }
 

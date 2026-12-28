@@ -222,6 +222,9 @@ pub enum JoinEnd {
     BotGone,
     /// The call ended with the bot still on it.
     CallEnded,
+    /// The media engine said the take-over's bot took a party other than the one asked for, so it was given
+    /// back at once.
+    WrongParty,
 }
 
 impl JoinEnd {
@@ -232,6 +235,7 @@ impl JoinEnd {
             Self::BotFailed => "the bot could not serve the call",
             Self::BotGone => "the bot's connection ended",
             Self::CallEnded => "the call ended",
+            Self::WrongParty => "the media engine gave the bot a party it was not asked for",
         }
     }
 }
