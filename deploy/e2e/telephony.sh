@@ -7895,7 +7895,7 @@ join_bot_id="$(upsert_stub_bot "Brought in bot" "$BOT_PORT" "$bot_secret")"
 join_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk "$carrier_trunk" --arg bot "$join_listener_bot_id" '{
   name: "Listened to, bot may join",
   nodes: [
-    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550192"]}},
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550141"]}},
     {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
     {id: "tap", position: {x: 400, y: 0}, block: {type: "listen", bot: $bot,
       direction: "both", channels: "stereo", sample_rate: 16000}},
@@ -7960,7 +7960,7 @@ for join_case in take_over_caller take_over_callee join whisper; do
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf /scenarios/invite_transcribed_uac.xml \
     -i "$stack_address" -p 5079 -mi "$stack_address" -mp 6079 \
-    -s +15550192 -cid_str "$call_id" \
+    -s +15550141 -cid_str "$call_id" \
     -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
     tail -n 40 "$work/sipp-$call_id.log" >&2
     docker logs "$listener_container" 2>&1 | tail -n 30 >&2
