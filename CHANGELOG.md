@@ -96,6 +96,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   siphon-pbx does not use until siphon-sip exposes it.
 - **siphon-sip 1.31.0.** An answer refused while a held call is still being handed back to its bridge is retried
   instead of failing. Its takeover of either party and its join and whisper modes are not used by siphon-pbx yet.
+- **Control SDK 0.25.0** (from 0.23.0). A refused control command now carries siphon-sip's machine-readable details
+  (the engine's refusal token and the argument at fault); no behaviour change on its own.
 
 ### Fixed
 

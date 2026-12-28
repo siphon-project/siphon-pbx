@@ -1083,6 +1083,7 @@ pub(crate) fn verb_error(error: ControlError) -> VerbError {
         ControlError::Command {
             code: ControlErrorCode::NotFound,
             message,
+            ..
         } => {
             if message.contains(NO_REGISTERED_CONTACT) {
                 VerbError::TargetNotFound(message)
@@ -1090,7 +1091,7 @@ pub(crate) fn verb_error(error: ControlError) -> VerbError {
                 VerbError::Gone
             }
         }
-        ControlError::Command { code, message } => VerbError::Refused {
+        ControlError::Command { code, message, .. } => VerbError::Refused {
             code: format!("{code:?}"),
             message,
         },
@@ -3623,10 +3624,10 @@ mod tests {
     fn a_call_that_no_longer_exists_is_gone_not_a_failure() {
         for message in ["no such channel", "call is gone", "media session is gone"] {
             assert_eq!(
-                verb_error(ControlError::Command {
-                    code: ControlErrorCode::NotFound,
-                    message: message.to_owned(),
-                }),
+                verb_error(ControlError::command(
+                    ControlErrorCode::NotFound,
+                    message.to_owned()
+                )),
                 VerbError::Gone,
                 "{message}"
             );
@@ -3642,10 +3643,10 @@ mod tests {
             "no registered contact for any target",
         ] {
             assert_eq!(
-                verb_error(ControlError::Command {
-                    code: ControlErrorCode::NotFound,
-                    message: message.to_owned(),
-                }),
+                verb_error(ControlError::command(
+                    ControlErrorCode::NotFound,
+                    message.to_owned()
+                )),
                 VerbError::TargetNotFound(message.to_owned()),
                 "{message}"
             );
@@ -3656,10 +3657,10 @@ mod tests {
     fn a_missing_target_says_the_target_is_missing_and_never_that_the_call_is_gone() {
         // The whole point of the variant: this string ends up in a log line an operator reads while
         // the call it is about is still up, and it used to claim the caller had hung up.
-        let error = verb_error(ControlError::Command {
-            code: ControlErrorCode::NotFound,
-            message: "no registered contact for sip:203@office.test".to_owned(),
-        });
+        let error = verb_error(ControlError::command(
+            ControlErrorCode::NotFound,
+            "no registered contact for sip:203@office.test".to_owned(),
+        ));
         let said = error.to_string();
         assert!(said.contains("target is not there"), "{said}");
         assert!(!said.contains("call is already gone"), "{said}");
@@ -3668,10 +3669,10 @@ mod tests {
     #[test]
     fn a_refusal_keeps_its_code_and_message() {
         assert_eq!(
-            verb_error(ControlError::Command {
-                code: ControlErrorCode::InvalidState,
-                message: "already answered".to_owned(),
-            }),
+            verb_error(ControlError::command(
+                ControlErrorCode::InvalidState,
+                "already answered".to_owned()
+            )),
             VerbError::Refused {
                 code: "InvalidState".to_owned(),
                 message: "already answered".to_owned(),
@@ -3693,10 +3694,10 @@ mod tests {
     /// fired once, so every pickup of a caller that was still waiting failed on the first collision.
     #[test]
     fn the_state_a_retry_could_get_past_is_the_one_the_client_really_sends() {
-        let refused = verb_error(ControlError::Command {
-            code: ControlErrorCode::InvalidState,
-            message: "leg already has a re-INVITE outstanding (RFC 3261 §14.1)".to_owned(),
-        });
+        let refused = verb_error(ControlError::command(
+            ControlErrorCode::InvalidState,
+            "leg already has a re-INVITE outstanding (RFC 3261 §14.1)".to_owned(),
+        ));
         assert!(
             refused.is_a_state_a_retry_could_get_past(),
             "the retry will never fire: {refused:?}"
@@ -3710,10 +3711,7 @@ mod tests {
             ControlErrorCode::Unavailable,
             ControlErrorCode::UnsupportedVerb,
         ] {
-            let refused = verb_error(ControlError::Command {
-                code: other,
-                message: "no".to_owned(),
-            });
+            let refused = verb_error(ControlError::command(other, "no".to_owned()));
             assert!(
                 !refused.is_a_state_a_retry_could_get_past(),
                 "{other:?} is not a state that settles: {refused:?}"
@@ -5730,20 +5728,19 @@ mod tests {
     /// `invalid_state` of the same verb, which is not.
     #[test]
     fn an_early_offer_refusal_is_told_from_siphon_sips_own_words() {
-        let relaying = verb_error(ControlError::Command {
-            code: ControlErrorCode::InvalidState,
-            message:
-                "offer \"early\" needs the caller on a media session of its own, and this caller's \
+        let relaying = verb_error(ControlError::command(
+            ControlErrorCode::InvalidState,
+            "offer \"early\" needs the caller on a media session of its own, and this caller's \
                       relays to another party since an earlier bridge — dial with offer \"delayed\""
-                    .to_owned(),
-        });
+                .to_owned(),
+        ));
         assert!(relaying.is_an_early_offer_refusal(), "{relaying:?}");
-        let dialling = verb_error(ControlError::Command {
-            code: ControlErrorCode::InvalidState,
-            message: "the caller already has phones ringing for it — cancel_dial them or wait for \
+        let dialling = verb_error(ControlError::command(
+            ControlErrorCode::InvalidState,
+            "the caller already has phones ringing for it — cancel_dial them or wait for \
                       DialAnswered / DialFailed"
                 .to_owned(),
-        });
+        ));
         assert!(!dialling.is_an_early_offer_refusal(), "{dialling:?}");
     }
 
