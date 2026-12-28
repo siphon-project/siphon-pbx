@@ -7,8 +7,11 @@
 //! What is read is a real header line, not the alphabet: Tesseract reads one-dot-stroke letters well in
 //! words and numbers but guesses at a run of unrelated capitals (measured: `Z` as `2` at every scale
 //! tried), which would test Tesseract rather than us. Every glyph was instead compared with FreeType's
-//! rendering of the font file when the table was made (`fax/font.rs`). The band is drawn at three times
-//! size, where Tesseract reads this line exactly.
+//! rendering of the font file when the table was made (`fax/font.rs`). The band is drawn at twice its
+//! size, where Tesseract 5.5.0 reads this line exactly in both of Ubuntu 26.04's builds, amd64 and
+//! amd64v3 (measured). At three times the amd64v3 build reads `0199` as `oO199` and the amd64 build reads
+//! it right; at four and more both misread digits. OCR is the variable here, not the bitmap: the same
+//! image, two builds of one Tesseract version.
 //!
 //! **A missing Tesseract FAILS the test**, as a missing PDF decoder does (`support/pdf_tools.rs`).
 
@@ -80,7 +83,7 @@ fn stamped_band(header: &Header<'_>, number_of_pages: usize, name: &str) -> Stri
     let composed = page::compose(&pages, header).unwrap();
     let directory = scratch(name);
     let image = directory.join("band.pbm");
-    write_band(composed.last().unwrap(), 3, &image);
+    write_band(composed.last().unwrap(), 2, &image);
     read_line(&image)
 }
 
