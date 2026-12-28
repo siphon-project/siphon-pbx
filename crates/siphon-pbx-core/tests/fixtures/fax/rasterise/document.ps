@@ -1,0 +1,10 @@
+%!PS
+% Two A4 pages with a filled rectangle each, at known places, and a line of text.
+<< /PageSize [595 842] >> setpagedevice
+/Helvetica findfont 24 scalefont setfont
+newpath 72 600 moveto 216 600 lineto 216 700 lineto 72 700 lineto closepath fill
+72 500 moveto (Page one) show
+showpage
+newpath 300 100 moveto 500 100 lineto 500 250 lineto 300 250 lineto closepath fill
+72 500 moveto (Page two) show
+showpage

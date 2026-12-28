@@ -20,7 +20,9 @@ postgres-tests = []
 [dependencies]
 hickory-resolver.workspace = true
 http-body-util.workspace = true
-hyper.workspace = true
+# The server side runs the fax rasteriser's Unix-socket endpoint; it is already compiled into the binary
+# through axum, so this adds no crate.
+hyper = { workspace = true, features = ["server"] }
 hyper-util.workspace = true
 jiff.workspace = true
 k256.workspace = true
@@ -41,7 +43,8 @@ siphon-pbx-flow = { path = "../siphon-pbx-flow" }
 # EVS) are built. Its only dependencies are thiserror and siphon-rtp-simd, which has none.
 siphon-rtp-codec = { git = "https://github.com/siphon-project/siphon-rtp", tag = "v0.19.1", default-features = false }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+# `process` runs poppler for the fax rasteriser, with the child killed when its deadline passes.
+tokio = { workspace = true, features = ["io-util", "process"] }
 tokio-postgres.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true

@@ -60,6 +60,7 @@ mod apply_security;
 mod brand;
 mod capture;
 mod cdr_delivery;
+mod fax_rasteriser;
 mod geo;
 mod init_database;
 mod log_ring;
@@ -153,6 +154,8 @@ usage:
                                              against that operator, and load the render without them
                                              into the proxy in SIPHON_PBX_PROXY_DIR; reads the
                                              server's configuration
+  siphon-pbx fax-rasteriser serve --socket <path>
+                                             draw PDFs into fax pages for siphon-pbx, on a Unix socket
   siphon-pbx probe [--wait <secs>] <url>...  wait until every http://<ip>:<port>/ URL answers 200
   siphon-pbx reset-password --operator <email>
   siphon-pbx reset-password --organisation <hostname> <email>
@@ -262,6 +265,7 @@ enum Command {
     OperatorResetSecondFactor(reset_second_factor::Reset),
     OperatorTokenIssue(operator_token::Issue),
     GeoClear { operator: String },
+    FaxRasteriser { socket: PathBuf },
     Version,
     Help,
 }
@@ -401,6 +405,13 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
             Ok(Command::OperatorTokenIssue(operator_token::parse_issue(
                 rest,
             )?))
+        }
+        [command, serve, flag, socket]
+            if command == "fax-rasteriser" && serve == "serve" && flag == "--socket" =>
+        {
+            Ok(Command::FaxRasteriser {
+                socket: PathBuf::from(socket),
+            })
         }
         [flag] if flag == "--version" || flag == "-V" => Ok(Command::Version),
         [flag] if flag == "--help" || flag == "-h" => Ok(Command::Help),
@@ -659,6 +670,7 @@ fn main() -> ExitCode {
         Command::ProxyApply { directory } => print_lines(proxy::apply(&directory)),
         Command::ProxyReset { operator } => print_lines(proxy::run_reset(&operator)),
         Command::InitDatabase => print_lines(init_database::run()),
+        Command::FaxRasteriser { socket } => fax_rasteriser::run(&socket),
         Command::Probe { wait, urls } => match probe::wait(&urls, wait) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
@@ -2567,6 +2579,19 @@ mod tests {
             other => panic!("expected a probe, got {other:?}"),
         }
         assert!(parse(&arguments(&["probe"])).is_err());
+        assert!(matches!(
+            parse(&arguments(&["fax-rasteriser", "serve", "--socket", "/run/fax/socket"])),
+            Ok(Command::FaxRasteriser { socket }) if socket == Path::new("/run/fax/socket")
+        ));
+        for wrong in [
+            &["fax-rasteriser"][..],
+            &["fax-rasteriser", "serve"],
+            &["fax-rasteriser", "serve", "--socket"],
+            &["fax-rasteriser", "start", "--socket", "/run/fax/socket"],
+            &["fax-rasteriser", "serve", "--path", "/run/fax/socket"],
+        ] {
+            assert!(parse(&arguments(wrong)).is_err(), "{wrong:?}");
+        }
         assert!(parse(&arguments(&["probe", "--wait", "90"])).is_err());
         assert!(
             parse(&arguments(&[

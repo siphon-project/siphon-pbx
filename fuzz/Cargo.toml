@@ -51,3 +51,10 @@ path = "fuzz_targets/fax_tiff_fuzz.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fax_pbm_fuzz"
+path = "fuzz_targets/fax_pbm_fuzz.rs"
+test = false
+doc = false
+bench = false

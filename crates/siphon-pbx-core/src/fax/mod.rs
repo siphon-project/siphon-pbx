@@ -11,7 +11,10 @@ pub mod bitmap;
 mod codes;
 pub mod font;
 pub mod page;
+pub mod pbm;
 pub mod pdf;
+pub mod rasteriser;
+pub mod rasteriser_server;
 pub mod t6;
 pub mod tiff;
 
