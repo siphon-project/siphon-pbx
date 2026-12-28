@@ -812,7 +812,10 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
   connecting dial's legs already carry the caller's offer. Desk phones on a bridging dial are offered early
   too, under the phone profile: a delayed offer set a phone up twice (answered alone in its own first codec,
   then re-INVITEd onto the caller's), and a G722-first phone's packets from before that re-INVITE reached a
-  PCMA-only carrier, which then played the caller nothing. A caller whose media relays to another party since an earlier bridge cannot be offered early
+  PCMA-only carrier, which then played the caller nothing. A call the PBX places itself to a registered
+  extension (a bot's warm-transfer consult, an API call) is offered early the same way, on this node as through
+  another node's hop: an app phone over WebSocket answers an INVITE without SDP `415`, so the rule cannot
+  depend on which node the phone registered with. Only a carrier leg still goes out offerless. A caller whose media relays to another party since an earlier bridge cannot be offered early
   (`caller_relaying`); the ring fails, takes its unavailable port, and says why in an error.
 - **A queue offers a Teams-bound agent the caller in Teams**, through the same target selection and media
   profile as a ring, and counts such an agent as reachable although no phone of theirs is registered here

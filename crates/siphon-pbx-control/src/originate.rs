@@ -128,7 +128,9 @@ pub struct Placement {
     /// Have the media engine make the INVITE's offer itself, from the profile's `offer` half (siphon-sip
     /// 1.24.0, `offer: "early"`), for a callee that refuses an INVITE without SDP (a Microsoft Teams user, since
     /// Direct Routing does) or does not offer in its 2xx (another node's siphon-sip, which anchors an offer as it does
-    /// for a ring). Every other leg goes out offerless, as every originate here always has.
+    /// for a ring), and for every leg to a registered extension, whichever node it registered with (an app phone
+    /// over WebSocket answers an INVITE without SDP `415`). A leg to a carrier goes out offerless, as it always
+    /// has.
     pub early_offer: bool,
 }
 
@@ -232,7 +234,7 @@ pub(crate) fn originate_media(placement: &Placement) -> Result<OriginateMedia, V
         profile: Some(placement.profile.to_owned()),
         ws_uri: placement.ws_uri.clone(),
         media_flags,
-        // Offerless, as every originate here has gone out: siphon-sip offers the callee's answer onward. The
+        // A carrier leg goes out offerless: siphon-sip offers the callee's answer onward. The
         // engine makes the offer for a callee that refuses an INVITE without SDP: a WhatsApp user (Meta) and a
         // Microsoft Teams user (Direct Routing), from the profile's offer half.
         offer: (placement.whatsapp || placement.early_offer)

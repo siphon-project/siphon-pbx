@@ -34329,7 +34329,7 @@ pub(crate) mod tests {
             placement.target,
             crate::originate::Target::Aor("sip:204@office.test".to_owned())
         );
-        assert!(!placement.early_offer);
+        assert!(placement.early_offer);
         assert!(placement.next_hop.is_none());
         assert!(placement.contact_host.is_none());
         assert_eq!(
@@ -34453,7 +34453,7 @@ pub(crate) mod tests {
             crate::originate::Target::Aor("sip:204@office.test:5061".to_owned())
         );
         assert!(local.next_hop.is_none() && local.headers.is_empty());
-        assert!(local.contact_host.is_none() && !local.early_offer);
+        assert!(local.contact_host.is_none() && local.early_offer);
         assert_eq!(
             local.profile,
             siphon_pbx_core::siphon_sip::voice_bot_profile_name(BotMedia::EngineTurns, true)

@@ -104,8 +104,11 @@ pub struct Approach {
     pub headers: Vec<(String, String)>,
     /// This node's cluster address as its Contact host, for a leg through another node.
     pub contact_host: Option<String>,
-    /// Whether the engine makes the INVITE's offer: a hop's far node anchors an offer it was sent as it does for
-    /// a ring.
+    /// Whether the engine makes the INVITE's offer. Always, for a leg to a registered extension, here or through
+    /// another node: an app phone over WebSocket answers an INVITE without SDP `415`, a desk phone offered in
+    /// its 2xx is set up twice (see the early-offer note in `docs/architecture.md`), and a hop's far node anchors
+    /// an offer it was sent as it does for a ring. One rule, so a transfer does not depend on which node the
+    /// phone registered with.
     pub early_offer: bool,
     kind: Kind,
 }
@@ -127,7 +130,7 @@ impl Approach {
                 next_hop: None,
                 headers: Vec::new(),
                 contact_host: None,
-                early_offer: false,
+                early_offer: true,
                 kind: Kind::Phone,
             },
             ExtensionReach::Node(leg) => Self {
@@ -226,7 +229,10 @@ mod tests {
         assert!(approach.next_hop.is_none());
         assert!(approach.headers.is_empty());
         assert!(approach.contact_host.is_none());
-        assert!(!approach.early_offer, "a desk phone offers in its 2xx");
+        assert!(
+            approach.early_offer,
+            "a phone here is offered early, as one through a node is"
+        );
         assert_eq!(approach.origin(), CallerOrigin::RegisteredPhone);
         assert_eq!(
             approach.consult_profile(BotMedia::EngineTurns),

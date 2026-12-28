@@ -10,8 +10,9 @@
          -> 200 -> ACK -> recv BYE (the caller left, and the bridge hangs its peer up) -> 200
 
   Plain RTP, so the engine's per-leg counters can say whether the caller's audio reached this party after
-  the join. Whether the INVITE carries an offer is siphon-sip's to choose for an anchored originate, so this
-  answers with its own description either way.
+  the join. The consult's INVITE must carry an offer (an app phone over WebSocket answers an INVITE without
+  SDP 415, so a transfer to a phone on this node must be offered early as one through another node is): the
+  call fails here when it arrives without a body.
 -->
 <scenario name="A warm transfer's destination that takes the call">
 
@@ -21,6 +22,9 @@
       <ereg regexp="@office\.test&gt;" search_in="hdr" header="From:"
             check_it="true" assign_to="caller_at_our_domain" />
       <log message="consulted about the caller at the organisation's domain: [$caller_at_our_domain]" />
+      <!-- Offered early: the INVITE itself carries the engine's SDP offer. -->
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="consult_offer" />
+      <log message="the consult's INVITE carried an offer: [$consult_offer]" />
     </action>
   </recv>
 

@@ -2357,7 +2357,10 @@ async fn a_call_placed_to_an_extension_registered_only_on_another_node_goes_thro
     );
     assert_eq!(local.profile, PHONE_ANCHOR_PROFILE);
     assert!(local.next_hop.is_none() && local.headers.is_empty() && local.contact_host.is_none());
-    assert!(!local.early_offer);
+    assert!(
+        local.early_offer,
+        "a phone here is offered early too: an app phone refuses an INVITE without SDP"
+    );
     assert!(
         matches!(
             verbs.as_slice(),
@@ -2465,8 +2468,8 @@ async fn an_extension_is_rung_first_and_the_number_is_dialled_onto_it_once_it_an
     assert_eq!(placements[0].profile, PHONE_ANCHOR_PROFILE);
     assert_eq!(placements[0].ws_uri, None);
     assert!(
-        !placements[0].early_offer,
-        "a phone is rung offerless, as every originate was"
+        placements[0].early_offer,
+        "a phone on this node is offered early, as one through another node is"
     );
     assert_eq!(placements[0].contact_host, None);
     assert_eq!(
