@@ -53,7 +53,7 @@ pub fn run(socket: &Path) -> ExitCode {
 }
 
 async fn listen(socket: &Path) -> Result<(), String> {
-    let (listener, identity, _lock) = prepare(socket)?;
+    let (listener, lock) = prepare(socket)?;
     let listener = tokio::net::UnixListener::from_std(listener)
         .map_err(|error| format!("cannot listen on the socket: {error}"))?;
     let rasteriser = Rasteriser::new(std::env::temp_dir());
@@ -67,36 +67,25 @@ async fn listen(socket: &Path) -> Result<(), String> {
         _ = terminate.recv() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
-    release(socket, identity);
+    release(socket, lock);
     tracing::info!("the fax rasteriser stopped");
     outcome
-}
-
-/// The file a socket is, by device and inode, so the one this process made can be told from another.
-type Identity = (u64, u64);
-
-fn identity(path: &Path) -> Option<Identity> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::symlink_metadata(path)
-        .ok()
-        .map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
 /// Bind `socket`, replacing a socket left by a run that has gone. A socket something still answers on is
 /// another rasteriser's, and anything that is not a socket is not ours: both are refused.
 ///
-/// The returned lock, `<socket>.lock`, is held for as long as this process serves. Two rasterisers
-/// starting together could otherwise both find the old socket dead, and the second remove the one the
-/// first had just bound.
-fn prepare(
-    socket: &Path,
-) -> Result<(std::os::unix::net::UnixListener, Identity, std::fs::File), String> {
-    let lock_path = socket.with_extension("lock");
+/// The returned lock, `<socket>.lock`, is held for as long as this process serves, and it is what makes
+/// the socket this process's: no other rasteriser binds the path without it. Two rasterisers starting
+/// together could otherwise both find the old socket dead, and the second remove the one the first had
+/// just bound. (Telling sockets apart by inode does not work: a socket removed and made again often gets
+/// the same inode number back.)
+fn prepare(socket: &Path) -> Result<(std::os::unix::net::UnixListener, std::fs::File), String> {
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&lock_path)
+        .open(socket.with_extension("lock"))
         .map_err(|error| format!("cannot open the lock beside the socket: {error}"))?;
     match lock.try_lock() {
         Ok(()) => {}
@@ -129,19 +118,15 @@ fn prepare(
     listener
         .set_nonblocking(true)
         .map_err(|error| format!("cannot listen on the socket: {error}"))?;
-    let made = identity(socket).ok_or("the socket vanished as it was made")?;
-    Ok((listener, made, lock))
+    Ok((listener, lock))
 }
 
-/// Remove `socket` on the way out, if it is still the one this process made.
-fn release(socket: &Path, made: Identity) {
-    if identity(socket) != Some(made) {
-        tracing::warn!(socket = %socket.display(), "the socket is no longer this process's; left in place");
-        return;
-    }
+/// Remove `socket` on the way out, while `lock` still makes it this process's, then let the lock go.
+fn release(socket: &Path, lock: std::fs::File) {
     if let Err(error) = std::fs::remove_file(socket) {
         tracing::warn!(%error, "cannot remove the socket on the way out");
     }
+    drop(lock);
 }
 
 #[cfg(test)]
@@ -159,14 +144,22 @@ mod tests {
         path
     }
 
+    /// Whether something answers on `socket`.
+    fn answers(socket: &Path) -> bool {
+        std::os::unix::net::UnixStream::connect(socket).is_ok()
+    }
+
     #[test]
     fn a_socket_left_by_a_run_that_has_gone_is_replaced() {
         let directory = directory("stale");
         let socket = directory.join("socket");
         drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-        assert!(socket.exists(), "the old run's socket is still there");
-        let (_listener, made, _lock) = prepare(&socket).unwrap();
-        assert_eq!(identity(&socket), Some(made));
+        assert!(
+            socket.exists() && !answers(&socket),
+            "the old run's dead socket"
+        );
+        let (_listener, _lock) = prepare(&socket).unwrap();
+        assert!(answers(&socket), "the new one listens at the same path");
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -175,13 +168,12 @@ mod tests {
         let directory = directory("live");
         let socket = directory.join("socket");
         let live = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let before = identity(&socket);
         assert!(
             prepare(&socket)
                 .unwrap_err()
                 .contains("another fax rasteriser")
         );
-        assert_eq!(identity(&socket), before, "the live socket is untouched");
+        assert!(answers(&socket), "the live socket is untouched");
         drop(live);
         // Positive control: once nothing answers, the same path is taken.
         assert!(prepare(&socket).is_ok());
@@ -203,42 +195,30 @@ mod tests {
     }
 
     #[test]
-    fn only_the_socket_this_process_made_is_removed_on_the_way_out() {
-        let directory = directory("release");
+    fn a_second_rasteriser_starting_beside_a_running_one_is_refused_by_the_lock() {
+        let directory = directory("lock");
         let socket = directory.join("socket");
-        let (first, made, first_lock) = prepare(&socket).unwrap();
-        drop((first, first_lock));
-        // Another run replaced it meanwhile.
-        let (_second, replaced, _lock) = prepare(&socket).unwrap();
-        release(&socket, made);
-        assert_eq!(
-            identity(&socket),
-            Some(replaced),
-            "the other run's socket stays"
-        );
-        release(&socket, replaced);
-        assert!(
-            !socket.exists(),
-            "positive control: its own socket is removed"
-        );
+        let (listener, lock) = prepare(&socket).unwrap();
+        // Even with the first's socket gone quiet, so the probe alone would call it stale, the lock
+        // refuses the second, and the first's socket stays where it is.
+        drop(listener);
+        assert!(prepare(&socket).unwrap_err().contains("lock"));
+        assert!(socket.exists(), "the first's socket is untouched");
+        drop(lock);
+        // Positive control: once the first has gone, the second starts.
+        assert!(prepare(&socket).is_ok());
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
-    fn a_second_rasteriser_starting_beside_a_running_one_is_refused_by_the_lock() {
-        let directory = directory("lock");
+    fn the_socket_is_removed_on_the_way_out_and_the_lock_let_go() {
+        let directory = directory("release");
         let socket = directory.join("socket");
-        let (listener, made, lock) = prepare(&socket).unwrap();
-        // Even with the first's socket gone quiet, the lock alone refuses the second.
+        let (listener, lock) = prepare(&socket).unwrap();
         drop(listener);
-        assert!(prepare(&socket).unwrap_err().contains("lock"));
-        assert_eq!(
-            identity(&socket),
-            Some(made),
-            "the first's socket is untouched"
-        );
-        drop(lock);
-        // Positive control: once the first has gone, the second starts.
+        release(&socket, lock);
+        assert!(!socket.exists(), "the socket is removed");
+        // The lock went with it: the next run starts.
         assert!(prepare(&socket).is_ok());
         std::fs::remove_dir_all(&directory).unwrap();
     }
