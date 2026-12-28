@@ -8001,12 +8001,14 @@ for join_case in take_over_caller take_over_callee join whisper; do
 
   # The call's path carries the join and its end, and the call went on to its own end after them.
   join_record="$(call_record "$call_id")"
-  jq -e '.trace | map(select(.step == "note") | .text) | (any(startswith("a listener brought the voice bot")))' \
+  jq -e --arg bot "$join_bot_id" --arg mode "$join_mode" \
+    '.trace | map(select(.step == "note") | .text) | any(startswith("a listener brought the voice bot \($bot) onto the call, \($mode)"))' \
     <<<"$join_record" >/dev/null ||
     fail "the call's path does not say a bot was brought in ($join_case): $(jq -c '[.trace[] | select(.step == "note")]' <<<"$join_record")"
-  jq -e '.trace | map(select(.step == "note") | .text) | (any(startswith("the voice bot a listener brought onto the call let go")))' \
+  jq -e --arg bot "$join_bot_id" --arg mode "$join_mode" \
+    '.trace | map(select(.step == "note") | .text) | any(startswith("the voice bot \($bot) a listener brought onto the call let go (\($mode))"))' \
     <<<"$join_record" >/dev/null ||
-    fail "the call's path does not say the bot left ($join_case)"
+    fail "the call's path does not say the bot left ($join_case): $(jq -c '[.trace[] | select(.step == "note") | .text]' <<<"$join_record")"
   jq -e '.trace | any(.node == "onward")' <<<"$join_record" >/dev/null ||
     fail "the call did not carry on to its dial out after the bot let go ($join_case)"
   printf '   (%s: started, copy flowing after, bot told why, call resumed)\n' "$join_case"
