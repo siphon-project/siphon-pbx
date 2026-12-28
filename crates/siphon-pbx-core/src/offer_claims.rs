@@ -16,6 +16,10 @@
 //! it passes, and [`OfferClaims::holds`] is how the cluster-wide busy view ([`crate::cluster_busy`]) reads it.
 //!
 //! Expiry is the database's own `now()`: a claim is compared against one clock, whichever node wrote it.
+//!
+//! **A row says what it is for** ([`ClaimKind`]): an offer ([`OfferClaims::claim`]) or a wrap-up
+//! ([`OfferClaims::hold`]). Whether an agent may be claimed does not depend on it; the queue status reads it to
+//! tell an agent who is ringing from one who is wrapping up.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -25,6 +29,42 @@ use crate::TenantId;
 use crate::db::Database;
 use crate::error::Result;
 use crate::instances::NodeId;
+
+/// What a claim on an agent is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimKind {
+    /// The agent is being offered a queue caller.
+    Offered,
+    /// The agent is wrapping up after a queue call.
+    WrapUp,
+}
+
+impl ClaimKind {
+    /// The value kept in `queue_agent_claims.kind`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Offered => "offered",
+            Self::WrapUp => "wrap_up",
+        }
+    }
+
+    /// Read back what [`ClaimKind::as_str`] wrote. The column's check admits nothing else.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "offered" => Some(Self::Offered),
+            "wrap_up" => Some(Self::WrapUp),
+            _ => None,
+        }
+    }
+}
+
+/// An unexpired claim on an agent, by anybody.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hold {
+    pub extension: String,
+    pub kind: ClaimKind,
+    pub until: jiff::Timestamp,
+}
 
 /// An answer, once it arrives.
 pub type ClaimFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -53,12 +93,12 @@ pub trait OfferClaims: Send + Sync + 'static {
         duration: Duration,
     ) -> ClaimFuture<'a, ()>;
 
-    /// Which of `extensions` are claimed or held right now by anybody, and until when.
+    /// Which of `extensions` are claimed or held right now by anybody, what for, and until when.
     fn holds<'a>(
         &'a self,
         tenant: &'a TenantId,
         extensions: &'a [String],
-    ) -> ClaimFuture<'a, Vec<(String, jiff::Timestamp)>>;
+    ) -> ClaimFuture<'a, Vec<Hold>>;
 }
 
 /// The claims, kept in `queue_agent_claims` and held under this process's node id.
@@ -85,10 +125,11 @@ impl OfferClaims for DatabaseOfferClaims {
             let connection = self.database.get().await?;
             let row = connection
                 .query_opt(
-                    "INSERT INTO queue_agent_claims (tenant_id, extension, claimed_by, expires_at)
-                     VALUES ($1::text::uuid, $2, $3, now() + make_interval(secs => $4))
+                    "INSERT INTO queue_agent_claims (tenant_id, extension, claimed_by, expires_at, kind)
+                     VALUES ($1::text::uuid, $2, $3, now() + make_interval(secs => $4), 'offered')
                      ON CONFLICT (tenant_id, extension) DO UPDATE
-                       SET claimed_by = excluded.claimed_by, expires_at = excluded.expires_at
+                       SET claimed_by = excluded.claimed_by, expires_at = excluded.expires_at,
+                           kind = excluded.kind
                        WHERE queue_agent_claims.expires_at <= now()
                           OR queue_agent_claims.claimed_by = excluded.claimed_by
                      RETURNING claimed_by",
@@ -128,10 +169,14 @@ impl OfferClaims for DatabaseOfferClaims {
             let connection = self.database.get().await?;
             connection
                 .execute(
-                    "INSERT INTO queue_agent_claims (tenant_id, extension, claimed_by, expires_at)
-                     VALUES ($1::text::uuid, $2, $3, now() + make_interval(secs => $4))
+                    // A hold that does not outlast the claim already there leaves that claim's kind: the row
+                    // still ends when that claim does, so it still is what that claim was.
+                    "INSERT INTO queue_agent_claims (tenant_id, extension, claimed_by, expires_at, kind)
+                     VALUES ($1::text::uuid, $2, $3, now() + make_interval(secs => $4), 'wrap_up')
                      ON CONFLICT (tenant_id, extension) DO UPDATE
                        SET claimed_by = excluded.claimed_by,
+                           kind = CASE WHEN excluded.expires_at >= queue_agent_claims.expires_at
+                                       THEN excluded.kind ELSE queue_agent_claims.kind END,
                            expires_at = GREATEST(queue_agent_claims.expires_at, excluded.expires_at)",
                     &[
                         &tenant.as_str(),
@@ -149,22 +194,37 @@ impl OfferClaims for DatabaseOfferClaims {
         &'a self,
         tenant: &'a TenantId,
         extensions: &'a [String],
-    ) -> ClaimFuture<'a, Vec<(String, jiff::Timestamp)>> {
+    ) -> ClaimFuture<'a, Vec<Hold>> {
         Box::pin(async move {
             let connection = self.database.get().await?;
             let rows = connection
                 .query(
-                    "SELECT extension, expires_at FROM queue_agent_claims
+                    "SELECT extension, expires_at, kind FROM queue_agent_claims
                      WHERE tenant_id = $1::text::uuid AND extension = ANY($2) AND expires_at > now()",
                     &[&tenant.as_str(), &extensions],
                 )
                 .await?;
             rows.iter()
                 .map(|row| {
-                    Ok((
-                        row.get::<_, String>(0),
-                        crate::time::timestamp(row.get::<_, std::time::SystemTime>(1))?,
-                    ))
+                    let extension: String = row.get(0);
+                    let kind: String = row.get(2);
+                    // The column's check admits only the two; anything else is a schema this release does
+                    // not know. The agent is still held (the claim is what keeps them from being rung), and
+                    // only what the hold is for is guessed.
+                    let kind = ClaimKind::parse(&kind).unwrap_or_else(|| {
+                        tracing::error!(
+                            organisation = %tenant,
+                            extension,
+                            kind,
+                            "an agent's claim is of a kind this release does not know; read as an offer"
+                        );
+                        ClaimKind::Offered
+                    });
+                    Ok(Hold {
+                        extension,
+                        kind,
+                        until: crate::time::timestamp(row.get::<_, std::time::SystemTime>(1))?,
+                    })
                 })
                 .collect()
         })

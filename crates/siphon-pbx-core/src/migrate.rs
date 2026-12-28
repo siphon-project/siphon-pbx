@@ -1477,6 +1477,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 170,
         sql: include_str!("../migrations/0170_call_events.sql"),
     },
+    Migration {
+        version: 171,
+        name: "queue agent claim kind",
+        // Expanding: a column with a default, which the release before never reads.
+        compatible_from: 170,
+        sql: include_str!("../migrations/0171_queue_agent_claim_kind.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

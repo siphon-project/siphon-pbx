@@ -15907,10 +15907,10 @@ nobody and every step below would be measuring the wrong thing"
 # would only make the step after this one wait for it.
 create_queue() {
   api_call POST /queues "$(jq -cn --arg name "$1" --argjson wait "$2" --argjson ring "$3" \
-    --argjson empty "$4" --arg member "$5" --arg music "$prompt_id" '{
+    --argjson empty "$4" --arg member "$5" --arg music "$prompt_id" --argjson wrap "${6:-0}" '{
       name: $name, strategy: "ring_all", max_wait_secs: $wait, join_when_empty: $empty,
       leave_when_empty: false, hold_music: $music, agent_ring_secs: $ring, agent_retry_secs: 1,
-      wrap_up_secs: 0, members: [{extension: $member, priority: 1}]
+      wrap_up_secs: $wrap, members: [{extension: $member, priority: 1}]
     }')" | jq -r .id
 }
 
@@ -16354,6 +16354,11 @@ queue_status_line() {
   fail "an organisation token without queues:read was not refused the queue status"
 [ "$(queue_status_line "$status_token" "$status_queue")" = "0 0" ] ||
   fail "the status queue was not empty before anybody called: $(queue_status_line "$status_token" "$status_queue")"
+# Its one member has no phone registered, so is away, and in nothing else.
+status_agents="$(queue_status_as "$status_token" | head -n -1 |
+  jq -c --arg queue "$status_queue" '.queues[] | select(.id == $queue) | .agents')"
+[ "$status_agents" = '{"total":1,"available":0,"ringing":0,"on_call":0,"wrap_up":0,"away":1,"logged_out":0}' ] ||
+  fail "a member with no phone registered was not counted away and only away: $status_agents"
 cp "$here/invite_queue_waits_uac.xml" "$work/scenarios/invite_queue_waits_uac.xml"
 call_id="e2e-queue-status-$run@example.invalid"
 status_caller="$(docker run --detach $(sipp_network) \
@@ -16426,13 +16431,33 @@ for _ in $(seq 40); do
   sleep 0.5
 done
 [ -n "$events_agent_registered" ] || fail "the call events agent $events_agent never reached siphon-pbx as registered"
-events_queue="$(create_queue "Events" 120 60 true "$events_agent")"
+# The answered queue has a wrap-up, so the agent is read as wrapping up once the call has ended.
+events_queue="$(create_queue "Events" 120 60 true "$events_agent" 30)"
 events_empty_queue="$(create_queue "Events nobody" 120 60 true "$events_nobody")"
 { [ -n "$events_queue" ] && [ "$events_queue" != null ] && [ -n "$events_empty_queue" ] &&
   [ "$events_empty_queue" != null ]; } || fail "the call events queues were not created"
 events_queue_flow="$(queue_flow "+15550233" "$events_queue" "")"
 events_empty_flow="$(queue_flow "+15550234" "$events_empty_queue" "")"
 events_token="$(api_call POST /tokens '{"name": "Desktop", "scopes": ["calls:events"]}' | jq -r .token)"
+events_board_token="$(api_call POST /tokens '{"name": "Events wallboard", "scopes": ["queues:read"]}' | jq -r .token)"
+[ -n "$events_board_token" ] && [ "$events_board_token" != null ] ||
+  fail "the token for reading the call events queues' status was not issued"
+# events_queue_status <queue id> <jq filter on that queue>: the filter's output, compact; nothing on a refusal.
+events_queue_status() {
+  curl --silent --show-error --resolve "office.test:$port:$stack_address" \
+    --header "authorization: Bearer $events_board_token" \
+    "http://office.test:$port/api/v1/queues/status" |
+    jq -c --arg queue "$1" ".queues[] | select(.id == \$queue) | $2" 2>/dev/null || true
+}
+# The control for the wrap-up read after the call: the registered agent is available before it.
+events_seen=""
+for _ in $(seq 10); do
+  events_seen="$(events_queue_status "$events_queue" '[.agents.available, .agents.wrap_up]')"
+  [ "$events_seen" = "[1,0]" ] && break
+  sleep 1
+done
+[ "$events_seen" = "[1,0]" ] ||
+  fail "the registered agent of the events queue was not available, and not wrapping up, before any call: $events_seen"
 events_other_token="$(api_call POST /tokens '{"name": "Not a desktop", "scopes": ["cdrs:read"]}' | jq -r .token)"
 { [ -n "$events_token" ] && [ "$events_token" != null ] && [ -n "$events_other_token" ] &&
   [ "$events_other_token" != null ]; } || fail "the tokens for following call events were not issued"
@@ -16496,6 +16521,15 @@ if ! docker run --rm $(sipp_network) \
 fi
 phone_passed "$events_phone" "the agent of the call whose events are followed"
 docker rm --force "$events_phone" >/dev/null 2>&1 || true
+# The call has ended and the queue's wrap-up of thirty seconds holds its agent.
+events_seen=""
+for _ in $(seq 10); do
+  events_seen="$(events_queue_status "$events_queue" '[.agents.available, .agents.wrap_up]')"
+  [ "$events_seen" = "[0,1]" ] && break
+  sleep 1
+done
+[ "$events_seen" = "[0,1]" ] ||
+  fail "the agent was not read as wrapping up after the queue call ended: $events_seen"
 events_abandoned_sip="e2e-events-abandoned-$run@example.invalid"
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
@@ -16533,6 +16567,14 @@ events_abandoned_id="$(python3 -I "$call_events_check" abandoned "$events_a" "$e
 # The id the events carry is the one the record the receiver was sent carries.
 wait_for_cdr "$events_answered_sip" "$cdr_good"
 wait_for_cdr "$events_abandoned_sip" "$cdr_good and .queues[0].result == \"abandoned\""
+# The day's counts are the records' own: once both records exist, the answered queue has one answered wait and the
+# other one abandoned wait, each the other's control.
+events_today="$(events_queue_status "$events_queue" '.today')"
+[ "$events_today" = '{"entered":1,"answered":1,"abandoned":0,"failed_over":0}' ] ||
+  fail "the answered queue's day was not one answered wait: $events_today"
+events_today="$(events_queue_status "$events_empty_queue" '.today')"
+[ "$events_today" = '{"entered":1,"answered":0,"abandoned":1,"failed_over":0}' ] ||
+  fail "the unstaffed queue's day was not one abandoned wait: $events_today"
 for pair in "$events_answered_sip:$events_answered_id" "$events_abandoned_sip:$events_abandoned_id"; do
   record_call_id="$(jq -rs --arg call "${pair%%:*}" \
     '[.[] | select(.sip_call_id == $call) | .call_id] | first // empty' "$cdr_dir/received.jsonl")"

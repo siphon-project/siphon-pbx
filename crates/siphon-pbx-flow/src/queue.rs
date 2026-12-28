@@ -352,6 +352,76 @@ pub fn member_available(id: &QueueId, member: &QueueMember, directory: &dyn Dire
     }
 }
 
+/// What the cluster knows an agent is doing that the directory does not show: on a call, being offered a queue
+/// caller, or wrapping up after a queue call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engaged {
+    OnCall,
+    Ringing,
+    WrappingUp,
+}
+
+/// Where one member of a queue stands now, for a reader that counts them (the queue status). Every member is in
+/// exactly one state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberState {
+    /// Could be offered a caller now: what [`member_available`] says, and not engaged anywhere in the cluster.
+    Available,
+    /// Being offered a queue caller.
+    Ringing,
+    /// On a call; a voice bot holding as many calls as it may.
+    OnCall,
+    /// Wrapping up after a queue call.
+    WrapUp,
+    /// On a break from this queue, on do-not-disturb, or with nothing that can be reached (no phone registered,
+    /// no app, no Teams); a voice bot the organisation does not have.
+    Away,
+    /// A member who logs in to the queue and is not logged in to it.
+    LoggedOut,
+}
+
+/// The state of `member` in queue `id`, from the directory and what the cluster says it is `engaged` in.
+///
+/// The first that applies wins: logged out, on a call, ringing, wrapping up, away, available. So an agent who is
+/// not logged in is counted as that whatever else they do, and one on a call is on a call whether or not their
+/// break has started. [`MemberState::Available`] is exactly [`member_available`] with nothing engaged.
+pub fn member_state(
+    id: &QueueId,
+    member: &QueueMember,
+    directory: &dyn Directory,
+    engaged: Option<Engaged>,
+) -> MemberState {
+    match &member.agent {
+        QueueAgent::Extension(extension) => {
+            if member.dynamic && !directory.queue_member_logged_in(id, extension) {
+                return MemberState::LoggedOut;
+            }
+            let state = agent_state(directory, extension);
+            match engaged {
+                Some(Engaged::OnCall) => return MemberState::OnCall,
+                _ if state == ExtensionState::Busy => return MemberState::OnCall,
+                Some(Engaged::Ringing) => return MemberState::Ringing,
+                Some(Engaged::WrappingUp) => return MemberState::WrapUp,
+                None => {}
+            }
+            if directory.queue_member_paused(id, extension) || state != ExtensionState::Available {
+                MemberState::Away
+            } else {
+                MemberState::Available
+            }
+        }
+        QueueAgent::Bot(bot) => {
+            if !directory.has_voice_bot(bot) {
+                MemberState::Away
+            } else if member_available(id, member, directory) {
+                MemberState::Available
+            } else {
+                MemberState::OnCall
+            }
+        }
+    }
+}
+
 fn is_reachable(directory: &dyn Directory, extension: &ExtensionId) -> bool {
     agent_state(directory, extension) != ExtensionState::Unavailable
 }
@@ -1334,6 +1404,152 @@ mod tests {
             &bot,
             &has_bot.with_bot_active_calls("assistant", 2)
         ));
+    }
+
+    #[test]
+    fn a_member_state_names_each_reason_an_agent_cannot_be_offered_a_caller() {
+        use crate::directory::ExtensionState;
+        let sales = QueueId::from("sales");
+        let desk = QueueMember::extension(ExtensionId::from("201"), 1);
+        let dynamic = QueueMember {
+            dynamic: true,
+            ..desk.clone()
+        };
+        let registered = StaticDirectory::new().with_extension("201", true);
+        let state = |member: &QueueMember, directory: &StaticDirectory, engaged| {
+            member_state(&sales, member, directory, engaged)
+        };
+
+        assert_eq!(state(&desk, &registered, None), MemberState::Available);
+        assert_eq!(
+            state(&desk, &registered, Some(Engaged::OnCall)),
+            MemberState::OnCall
+        );
+        assert_eq!(
+            state(
+                &desk,
+                &StaticDirectory::new().with_extension_state("201", ExtensionState::Busy),
+                None
+            ),
+            MemberState::OnCall,
+            "a phone whose own state is busy is on a call without the cluster saying so"
+        );
+        assert_eq!(
+            state(&desk, &registered, Some(Engaged::Ringing)),
+            MemberState::Ringing
+        );
+        assert_eq!(
+            state(&desk, &registered, Some(Engaged::WrappingUp)),
+            MemberState::WrapUp
+        );
+        assert_eq!(
+            state(
+                &desk,
+                &registered.clone().with_queue_pause("sales", "201"),
+                None
+            ),
+            MemberState::Away
+        );
+        assert_eq!(
+            state(&desk, &registered.clone().with_do_not_disturb("201"), None),
+            MemberState::Away
+        );
+        assert_eq!(
+            state(&desk, &StaticDirectory::new(), None),
+            MemberState::Away,
+            "nothing registered"
+        );
+        assert_eq!(state(&dynamic, &registered, None), MemberState::LoggedOut);
+        assert_eq!(
+            state(&dynamic, &registered, Some(Engaged::OnCall)),
+            MemberState::LoggedOut,
+            "a member not logged in is counted as that whatever else they are doing"
+        );
+        assert_eq!(
+            state(
+                &dynamic,
+                &registered.clone().with_queue_login("sales", "201"),
+                None
+            ),
+            MemberState::Available,
+            "the control: the same member logged in is available"
+        );
+        assert_eq!(
+            state(
+                &desk,
+                &registered.clone().with_queue_pause("sales", "201"),
+                Some(Engaged::OnCall)
+            ),
+            MemberState::OnCall,
+            "on a call wins over a break"
+        );
+
+        let bot = QueueMember {
+            agent: QueueAgent::Bot(VoiceBotId::from("assistant")),
+            max_concurrent: Some(2),
+            ..desk.clone()
+        };
+        let has_bot = StaticDirectory::new().with_voice_bot("assistant");
+        assert_eq!(
+            state(&bot, &StaticDirectory::new(), None),
+            MemberState::Away
+        );
+        assert_eq!(
+            state(
+                &bot,
+                &has_bot.clone().with_bot_active_calls("assistant", 1),
+                None
+            ),
+            MemberState::Available
+        );
+        assert_eq!(
+            state(&bot, &has_bot.with_bot_active_calls("assistant", 2), None),
+            MemberState::OnCall
+        );
+    }
+
+    #[test]
+    fn a_member_state_is_available_exactly_when_member_available_says_so_and_nothing_engages_them()
+    {
+        use crate::directory::ExtensionState;
+        let sales = QueueId::from("sales");
+        let desk = QueueMember::extension(ExtensionId::from("201"), 1);
+        let dynamic = QueueMember {
+            dynamic: true,
+            ..desk.clone()
+        };
+        let bot = QueueMember {
+            agent: QueueAgent::Bot(VoiceBotId::from("assistant")),
+            max_concurrent: Some(1),
+            ..desk.clone()
+        };
+        let registered = StaticDirectory::new().with_extension("201", true);
+        let directories = [
+            StaticDirectory::new(),
+            registered.clone(),
+            StaticDirectory::new().with_extension_state("201", ExtensionState::Busy),
+            registered.clone().with_do_not_disturb("201"),
+            registered.clone().with_queue_pause("sales", "201"),
+            registered.clone().with_queue_login("sales", "201"),
+            StaticDirectory::new().with_voice_bot("assistant"),
+            StaticDirectory::new()
+                .with_voice_bot("assistant")
+                .with_bot_active_calls("assistant", 1),
+        ];
+        let mut available = 0;
+        for directory in &directories {
+            for member in [&desk, &dynamic, &bot] {
+                let free = member_available(&sales, member, directory);
+                available += usize::from(free);
+                assert_eq!(
+                    member_state(&sales, member, directory, None) == MemberState::Available,
+                    free,
+                    "{member:?} in {directory:?}"
+                );
+            }
+        }
+        // The control: the table above is not all one answer.
+        assert!(available > 0 && available < directories.len() * 3);
     }
 
     #[test]

@@ -3,7 +3,11 @@
 //! Counts and durations only; no caller and no agent is named. The line comes from every node that runs the queue
 //! ([`crate::cluster_queues`]), and who is free from the same directory a call's own queue is run against, so a
 //! phone on do-not-disturb, an agent on a break or one who is not logged in does not count as available here
-//! either.
+//! either. Each agent is counted in one state ([`member_state`]), from that directory and from what the cluster
+//! says they are doing: on a call, offered a caller or wrapping up ([`siphon_pbx_core::cluster_busy::Busy`]).
+//!
+//! The day's counts are added up from the call detail records ([`queue_counts::waits_today`]), so they are the
+//! numbers a mediation system reading the same records gets.
 
 use axum::Json;
 use axum::extract::{FromRequestParts, Path, State};
@@ -12,9 +16,11 @@ use axum::http::request::Parts;
 use axum::response::IntoResponse;
 use serde::Serialize;
 use siphon_pbx_core::api_tokens::Scope;
+use siphon_pbx_core::cluster_busy::Busy;
+use siphon_pbx_core::queue_counts::{self, QueueDay};
 use siphon_pbx_core::{TenantId, directory, queues, tenants};
 use siphon_pbx_flow::ids::QueueId;
-use siphon_pbx_flow::queue::member_available;
+use siphon_pbx_flow::queue::{Engaged, MemberState, member_state};
 
 use crate::AppState;
 use crate::cluster_queues;
@@ -51,15 +57,57 @@ impl FromRequestParts<AppState> for ReadingQueues {
     }
 }
 
-/// How many agents a queue has and how many of them could take a call now.
+/// How many agents a queue has and where each of them stands.
 ///
-/// `total` counts every member the queue is configured with, a dynamic agent who is not logged in included.
-/// `available` is who is free right now: not on do-not-disturb, not on a break, not on a call, logged in where the
-/// queue asks for it. It does not yet leave out an agent in wrap-up or in the rest after an unanswered offer.
-#[derive(Debug, Serialize)]
+/// `total` counts every member the queue is configured with, a dynamic agent who is not logged in included, and
+/// every member is in exactly one of the other counts, so they add up to it. `available` is who could take a
+/// call now; it does not leave out an agent resting after an unanswered offer, which only the node running that
+/// queue knows.
+#[derive(Debug, Default, Serialize)]
 struct Agents {
     total: usize,
     available: usize,
+    ringing: usize,
+    on_call: usize,
+    wrap_up: usize,
+    away: usize,
+    logged_out: usize,
+}
+
+impl Agents {
+    fn count(&mut self, state: MemberState) {
+        self.total += 1;
+        let count = match state {
+            MemberState::Available => &mut self.available,
+            MemberState::Ringing => &mut self.ringing,
+            MemberState::OnCall => &mut self.on_call,
+            MemberState::WrapUp => &mut self.wrap_up,
+            MemberState::Away => &mut self.away,
+            MemberState::LoggedOut => &mut self.logged_out,
+        };
+        *count += 1;
+    }
+}
+
+/// How the waits in a queue ended today, from the call detail records of calls that ended today in the
+/// organisation's time zone.
+#[derive(Debug, Default, Serialize)]
+struct Today {
+    entered: u64,
+    answered: u64,
+    abandoned: u64,
+    failed_over: u64,
+}
+
+impl From<QueueDay> for Today {
+    fn from(day: QueueDay) -> Self {
+        Self {
+            entered: day.entered,
+            answered: day.answered,
+            abandoned: day.abandoned,
+            failed_over: day.failed_over,
+        }
+    }
 }
 
 /// One queue as it stands now.
@@ -72,6 +120,7 @@ struct QueueStatus {
     /// How long the caller who has waited longest has waited; zero when nobody waits.
     longest_wait_secs: u64,
     agents: Agents,
+    today: Today,
 }
 
 /// Every queue of an organisation, by name.
@@ -109,7 +158,8 @@ async fn read(state: &AppState, tenant: &TenantId) -> ApiResult<QueuesStatus> {
             partial: false,
         });
     }
-    let directory = directory::load(&state.database, tenant, jiff::Timestamp::now()).await?;
+    let now = jiff::Timestamp::now();
+    let directory = directory::load(&state.database, tenant, now).await?;
     let mut extensions: Vec<String> = records
         .iter()
         .flat_map(|record| &record.settings.members)
@@ -121,10 +171,13 @@ async fn read(state: &AppState, tenant: &TenantId) -> ApiResult<QueuesStatus> {
     let ids: Vec<QueueId> = records.iter().map(|record| record.id.clone()).collect();
     // Every agent is asked about, not only those with a phone registered: one reached through Teams or an app is
     // available without one, and only the cluster's calls say they are on a call.
-    let (busy, gathered) = tokio::join!(
+    let (busy, gathered, today) = tokio::join!(
         state.cluster_busy.busy(tenant, &extensions),
         cluster_queues::gather(state, tenant, &ids),
+        queue_counts::waits_today(&state.database, tenant, now),
     );
+    // A count that could not be read is an error, never a zero a wallboard would show as the day's number.
+    let mut today: std::collections::HashMap<QueueId, QueueDay> = today?.into_iter().collect();
     let partial = !busy.unreachable.is_empty()
         || !gathered.unreachable.is_empty()
         || gathered.members_unreadable;
@@ -141,23 +194,25 @@ async fn read(state: &AppState, tenant: &TenantId) -> ApiResult<QueuesStatus> {
         .into_iter()
         .map(|record| {
             let line = gathered.lines.get(&record.id).copied().unwrap_or_default();
-            let available = record
-                .settings
-                .members
-                .iter()
-                .filter(|member| {
-                    member_available(&record.id, member, &directory)
-                        && member
-                            .agent
-                            .extension()
-                            .is_none_or(|extension| !busy.busy.contains_key(extension.as_str()))
-                })
-                .count();
+            let mut agents = Agents::default();
+            for member in &record.settings.members {
+                let engaged = member
+                    .agent
+                    .extension()
+                    .and_then(|extension| busy.busy.get(extension.as_str()))
+                    .map(|busy| match busy {
+                        Busy::OnCall { .. } => Engaged::OnCall,
+                        Busy::Offered(_) => Engaged::Ringing,
+                        Busy::WrapUp(_) => Engaged::WrappingUp,
+                    });
+                agents.count(member_state(&record.id, member, &directory, engaged));
+            }
             QueueStatus {
-                agents: Agents {
-                    total: record.settings.members.len(),
-                    available,
-                },
+                agents,
+                today: today
+                    .remove(&record.id)
+                    .map(Today::from)
+                    .unwrap_or_default(),
                 id: record.id,
                 name: record.settings.name,
                 waiting: line.waiting,

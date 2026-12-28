@@ -120,3 +120,67 @@ pub async fn answered_today(
         })
         .collect())
 }
+
+/// How the waits in one queue ended, over the calls that ended today.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueueDay {
+    /// Every wait, however it ended.
+    pub entered: u64,
+    /// An agent, a person or a voice bot, took the caller.
+    pub answered: u64,
+    /// The caller hung up while waiting.
+    pub abandoned: u64,
+    /// The queue's maximum wait passed, or nobody staffed it.
+    pub failed_over: u64,
+}
+
+/// The waits of every queue of the organisation on the call detail records of calls that ended on the day `at`
+/// falls on in its time zone, by queue.
+///
+/// **The records are the one source**, so these are the same numbers a mediation system adds up from the records
+/// it is sent: each entry of a record's `queues` is one wait, with how it ended (`result`). That makes them lag a
+/// call's end by the record's settle window ([`crate::cdr::SETTLE`]), and a caller still in the line is not here
+/// at all (a reader has the queue's own line for that). A call is counted on the day it ended.
+pub async fn waits_today(
+    database: &Database,
+    tenant: &TenantId,
+    at: jiff::Timestamp,
+) -> Result<Vec<(QueueId, QueueDay)>> {
+    let at = SystemTime::from(at);
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            "SELECT wait ->> 'id',
+                    count(*),
+                    count(*) FILTER (WHERE wait ->> 'result' = 'answered'),
+                    count(*) FILTER (WHERE wait ->> 'result' = 'abandoned'),
+                    count(*) FILTER (WHERE wait ->> 'result' = 'failed_over')
+             FROM cdrs
+             JOIN tenants ON tenants.id = cdrs.tenant_id
+             CROSS JOIN LATERAL jsonb_array_elements(COALESCE(cdrs.record -> 'queues', '[]'::jsonb)) AS wait
+             WHERE tenants.id = $1::text::uuid
+               AND cdrs.ended_at >= (date_trunc('day', $2::timestamptz AT TIME ZONE tenants.time_zone)
+                                     AT TIME ZONE tenants.time_zone)
+               AND wait ->> 'id' IS NOT NULL
+             GROUP BY 1",
+            &[&tenant.as_str(), &at],
+        )
+        .await?;
+    let count = |row: &tokio_postgres::Row, column: usize| {
+        u64::try_from(row.get::<_, i64>(column)).unwrap_or(0)
+    };
+    Ok(rows
+        .iter()
+        .map(|row| {
+            (
+                QueueId::from(row.get::<_, String>(0).as_str()),
+                QueueDay {
+                    entered: count(row, 1),
+                    answered: count(row, 2),
+                    abandoned: count(row, 3),
+                    failed_over: count(row, 4),
+                },
+            )
+        })
+        .collect())
+}

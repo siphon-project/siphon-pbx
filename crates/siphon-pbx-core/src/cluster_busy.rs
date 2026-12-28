@@ -24,6 +24,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::TenantId;
 use crate::live_call_registry::LiveCall;
+use crate::offer_claims::{ClaimKind, Hold};
 
 /// Why an extension is busy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +32,10 @@ pub enum Busy {
     /// On a live call, which ends when it ends: the call's id and the node carrying it, so a call that is
     /// wrongly still listed can be found.
     OnCall { call: String, node: String },
-    /// Claimed or in wrap-up until this instant.
-    Until(jiff::Timestamp),
+    /// Being offered a queue caller, claimed until this instant.
+    Offered(jiff::Timestamp),
+    /// Wrapping up after a queue call until this instant.
+    WrapUp(jiff::Timestamp),
 }
 
 impl Busy {
@@ -66,13 +69,17 @@ pub trait ClusterBusy: Send + Sync + 'static {
 /// What `calls` and `holds` say about `extensions`. A live call wins over a hold, as it has no end to name.
 pub fn busy_extensions(
     calls: &[LiveCall],
-    holds: &[(String, jiff::Timestamp)],
+    holds: &[Hold],
     extensions: &[String],
 ) -> BTreeMap<String, Busy> {
     let mut busy = BTreeMap::new();
-    for (extension, until) in holds {
-        if extensions.contains(extension) {
-            let _ = busy.insert(extension.clone(), Busy::Until(*until));
+    for hold in holds {
+        if extensions.contains(&hold.extension) {
+            let reason = match hold.kind {
+                ClaimKind::Offered => Busy::Offered(hold.until),
+                ClaimKind::WrapUp => Busy::WrapUp(hold.until),
+            };
+            let _ = busy.insert(hold.extension.clone(), reason);
         }
     }
     for call in calls {
@@ -153,13 +160,23 @@ mod tests {
     }
 
     #[test]
-    fn a_hold_says_until_when_and_a_live_call_wins_over_it() {
+    fn a_hold_says_what_it_is_for_and_until_when_and_a_live_call_wins_over_it() {
         let until: jiff::Timestamp = "2026-12-14T10:00:00Z".parse().unwrap_or_default();
-        let holds = [("201".to_owned(), until), ("202".to_owned(), until)];
-        let calls = [call(None, Some("202"), &[])];
-        let busy = busy_extensions(&calls, &holds, &names(&["201", "202"]));
-        assert_eq!(busy.get("201"), Some(&Busy::Until(until)));
-        assert_eq!(busy.get("202"), Some(&Busy::on_call("call", "node-b")));
+        let hold = |extension: &str, kind| Hold {
+            extension: extension.to_owned(),
+            kind,
+            until,
+        };
+        let holds = [
+            hold("201", ClaimKind::Offered),
+            hold("202", ClaimKind::WrapUp),
+            hold("203", ClaimKind::WrapUp),
+        ];
+        let calls = [call(None, Some("203"), &[])];
+        let busy = busy_extensions(&calls, &holds, &names(&["201", "202", "203"]));
+        assert_eq!(busy.get("201"), Some(&Busy::Offered(until)));
+        assert_eq!(busy.get("202"), Some(&Busy::WrapUp(until)));
+        assert_eq!(busy.get("203"), Some(&Busy::on_call("call", "node-b")));
     }
 
     #[test]

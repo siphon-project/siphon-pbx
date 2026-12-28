@@ -705,7 +705,9 @@ same answer:
       "name": "Sales",
       "waiting": 3,
       "longest_wait_secs": 42,
-      "agents": { "total": 6, "available": 1 }
+      "agents": { "total": 6, "available": 1, "ringing": 0, "on_call": 3, "wrap_up": 1, "away": 1,
+                  "logged_out": 0 },
+      "today": { "entered": 120, "answered": 104, "abandoned": 9, "failed_over": 4 }
     }
   ],
   "partial": false
@@ -715,9 +717,22 @@ same answer:
 - Every queue of the organisation is in it, by name. An organisation without queues has an empty list.
 - `waiting` and `longest_wait_secs` are added up over every node of the cluster.
 - `agents.total` counts every member the queue is configured with: voice bots, and agents who log in to the queue
-  and are not logged in now. `agents.available` counts those who could take a call now: a phone that can be reached,
-  on no call, not on do-not-disturb, not on a break from the queue and, for a member who logs in, logged in; a
-  voice bot that holds fewer calls than its maximum. It does not yet leave out an agent in wrap-up or in the rest after an unanswered offer.
+  and are not logged in now. Every member is in exactly one of the other counts, so they add up to `total`. The
+  first that applies is the one:
+  - `logged_out`: a member who logs in to the queue and is not logged in;
+  - `on_call`: on a call anywhere in the cluster; a voice bot holding as many calls as its maximum;
+  - `ringing`: being offered one of the queue's callers;
+  - `wrap_up`: in the wrap-up after a queue call;
+  - `away`: on a break from the queue, on do-not-disturb, or with no phone, app or Teams line that can be reached;
+    a voice bot the organisation does not have;
+  - `available`: could take a call now. An agent resting after an unanswered offer is still counted here: only the
+    node running the queue knows about that rest.
+- `today` counts the waits on the [call detail records](call-detail-records.md) of calls that ended today, in the
+  organisation's time zone, so it adds up to what a system reading those records counts. `entered` is every wait,
+  however it ended (a caller who pressed the breakout key too, so it can be more than the other three together);
+  `answered`, `abandoned` and `failed_over` are the waits whose `result` says so. A call that waited in a queue twice
+  counts twice. A record is made about 15 seconds after its call ends, so a call shows up here that much later, and
+  a caller still in the line is in `waiting`, not here.
 - `partial` is `true` when a node of the cluster could not be asked, or when the list of nodes could not be read at
   all so none was asked. The counts are then what is known and may be off.
 - No caller and no agent is named. The answer is `Cache-Control: no-store`; polling every few seconds is fine

@@ -335,7 +335,8 @@ impl OfferClaims for Unclaimed {
         &'a self,
         _: &'a TenantId,
         _: &'a [String],
-    ) -> siphon_pbx_core::offer_claims::ClaimFuture<'a, Vec<(String, jiff::Timestamp)>> {
+    ) -> siphon_pbx_core::offer_claims::ClaimFuture<'a, Vec<siphon_pbx_core::offer_claims::Hold>>
+    {
         Box::pin(async { Ok(Vec::new()) })
     }
 }
@@ -920,7 +921,7 @@ impl QueueTask {
                         call: call.clone(),
                         node: node.clone(),
                     },
-                    Busy::Until(until) => Skip::Held { until: *until },
+                    Busy::Offered(until) | Busy::WrapUp(until) => Skip::Held { until: *until },
                 };
                 // Said when it is news, not on every retry: see [`Idle::skip`].
                 if self.idle.skip(call, agent.as_str(), skip) {
@@ -2650,7 +2651,7 @@ mod tests {
             &'a self,
             _: &'a TenantId,
             _: &'a [String],
-        ) -> ClaimFuture<'a, Vec<(String, jiff::Timestamp)>> {
+        ) -> ClaimFuture<'a, Vec<siphon_pbx_core::offer_claims::Hold>> {
             Box::pin(async { Ok(Vec::new()) })
         }
     }

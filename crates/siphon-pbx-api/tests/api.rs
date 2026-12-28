@@ -54250,6 +54250,10 @@ async fn a_token_write_is_held_to_the_same_checks_as_the_console_and_changes_not
 /// the cluster-wide busy view and the queue host.
 struct Scripted {
     busy: &'static [&'static str],
+    /// Claimed for an offer of a queue caller.
+    offered: &'static [&'static str],
+    /// Held for a wrap-up.
+    wrapping_up: &'static [&'static str],
     lines: siphon_pbx_core::queue_lines::QueueLine,
 }
 
@@ -54259,16 +54263,24 @@ impl siphon_pbx_core::cluster_busy::ClusterBusy for Scripted {
         _: &'a siphon_pbx_core::TenantId,
         extensions: &'a [String],
     ) -> siphon_pbx_core::cluster_busy::BusyFuture<'a> {
+        use siphon_pbx_core::cluster_busy::Busy;
+        let until = jiff::Timestamp::now();
         Box::pin(async move {
             siphon_pbx_core::cluster_busy::ClusterBusyReport {
                 busy: extensions
                     .iter()
-                    .filter(|extension| self.busy.contains(&extension.as_str()))
-                    .map(|extension| {
-                        (
-                            extension.clone(),
-                            siphon_pbx_core::cluster_busy::Busy::on_call("call", "node-b"),
-                        )
+                    .filter_map(|extension| {
+                        let name = extension.as_str();
+                        let busy = if self.busy.contains(&name) {
+                            Busy::on_call("call", "node-b")
+                        } else if self.offered.contains(&name) {
+                            Busy::Offered(until)
+                        } else if self.wrapping_up.contains(&name) {
+                            Busy::WrapUp(until)
+                        } else {
+                            return None;
+                        };
+                        Some((extension.clone(), busy))
                     })
                     .collect(),
                 unreachable: Vec::new(),
@@ -54294,7 +54306,23 @@ impl App {
         busy: &'static [&'static str],
         lines: siphon_pbx_core::queue_lines::QueueLine,
     ) -> Self {
-        let scripted = Arc::new(Scripted { busy, lines });
+        self.where_the_cluster_holds(busy, &[], &[], lines)
+    }
+
+    /// As [`App::where_the_cluster_says`], with `offered` claimed for a queue caller and `wrapping_up` held.
+    fn where_the_cluster_holds(
+        &self,
+        busy: &'static [&'static str],
+        offered: &'static [&'static str],
+        wrapping_up: &'static [&'static str],
+        lines: siphon_pbx_core::queue_lines::QueueLine,
+    ) -> Self {
+        let scripted = Arc::new(Scripted {
+            busy,
+            offered,
+            wrapping_up,
+            lines,
+        });
         let state = AppState {
             cluster_busy: Arc::clone(&scripted)
                 as Arc<dyn siphon_pbx_core::cluster_busy::ClusterBusy>,
@@ -54312,6 +54340,11 @@ impl App {
 
 /// Phones 201 and 202 registered at node `node`, which must be a live member.
 async fn phones_registered(test: &TestDatabase, node: &str) {
+    these_phones_registered(test, node, &[("201", "192.0.2.50"), ("202", "192.0.2.51")]).await;
+}
+
+/// Each `(number, address)` phone registered at node `node`, which must be a live member.
+async fn these_phones_registered(test: &TestDatabase, node: &str, phones: &[(&str, &str)]) {
     use siphon_pbx_core::registrations::{self, AorBindings, Binding};
     // A registration lands under the organisation whose SIP domain its address of record names.
     test.database
@@ -54324,7 +54357,7 @@ async fn phones_registered(test: &TestDatabase, node: &str) {
         )
         .await
         .expect("SIP domain");
-    for (number, address) in [("201", "192.0.2.50"), ("202", "192.0.2.51")] {
+    for (number, address) in phones {
         registrations::record_extension(
             &test.database,
             &siphon_pbx_core::instances::NodeId::parse(node).expect("a node id"),
@@ -57390,9 +57423,13 @@ async fn a_token_reads_each_queues_line_and_agents_and_the_operator_reads_the_sa
         json!({
             "queues": [
                 { "id": sales, "name": "Sales", "waiting": 3, "longest_wait_secs": 42,
-                  "agents": { "total": 2, "available": 1 } },
+                  "agents": { "total": 2, "available": 1, "ringing": 0, "on_call": 1, "wrap_up": 0,
+                              "away": 0, "logged_out": 0 },
+                  "today": { "entered": 0, "answered": 0, "abandoned": 0, "failed_over": 0 } },
                 { "id": support.body["id"], "name": "Support", "waiting": 3, "longest_wait_secs": 42,
-                  "agents": { "total": 2, "available": 1 } }
+                  "agents": { "total": 2, "available": 1, "ringing": 0, "on_call": 0, "wrap_up": 0,
+                              "away": 0, "logged_out": 1 },
+                  "today": { "entered": 0, "answered": 0, "abandoned": 0, "failed_over": 0 } }
             ],
             "partial": false
         }),
@@ -57447,6 +57484,194 @@ async fn a_token_reads_each_queues_line_and_agents_and_the_operator_reads_the_sa
 }
 
 #[tokio::test]
+async fn queue_status_counts_each_agent_in_one_state_and_the_days_waits_from_the_records() {
+    use siphon_pbx_core::queue_lines::QueueLine;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    for number in ["201", "202", "203", "204", "205", "206", "207"] {
+        let created = office
+            .json(
+                "POST",
+                "/api/v1/extensions",
+                json!({ "number": number, "name": format!("Desk {number}"), "voicemail": false }),
+            )
+            .await;
+        assert!(
+            created.status == StatusCode::CREATED || created.status == StatusCode::CONFLICT,
+            "{}",
+            created.body
+        );
+    }
+    let queue = office
+        .json(
+            "POST",
+            "/api/v1/queues",
+            json!({
+                "name": "Sales", "strategy": "linear", "max_wait_secs": 120,
+                "join_when_empty": true, "leave_when_empty": false, "agent_ring_secs": 20,
+                "agent_retry_secs": 5, "wrap_up_secs": 10,
+                "members": [
+                    { "extension": "201", "priority": 1 }, { "extension": "202", "priority": 1 },
+                    { "extension": "203", "priority": 1 }, { "extension": "204", "priority": 1 },
+                    { "extension": "205", "priority": 1 }, { "extension": "206", "priority": 1 },
+                    { "extension": "207", "priority": 1, "dynamic": true }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(queue.status, StatusCode::CREATED, "{}", queue.body);
+    let sales = queue.body["id"].as_str().expect("queue id").to_owned();
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    these_phones_registered(
+        &test,
+        "node-a",
+        &[
+            ("201", "192.0.2.50"),
+            ("202", "192.0.2.51"),
+            ("203", "192.0.2.52"),
+            ("204", "192.0.2.53"),
+            ("205", "192.0.2.54"),
+            ("206", "192.0.2.55"),
+            ("207", "192.0.2.56"),
+        ],
+    )
+    .await;
+    // Made after the phones registered: registering gives every organisation there is the office's SIP domain.
+    let (other_id, _) = create_organisation(
+        &mut operator,
+        "Other Office",
+        "other.test",
+        "other@example.com",
+    )
+    .await;
+    // 205 takes a break from the queue, 206 puts their phone on do-not-disturb, 207 must log in and has not.
+    let paused = office
+        .json(
+            "PUT",
+            &format!("/api/v1/queues/{sales}/agents/205"),
+            json!({ "paused": true }),
+        )
+        .await;
+    assert!(
+        paused.status.is_success(),
+        "{} {}",
+        paused.status,
+        paused.body
+    );
+    let quiet = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/206/do-not-disturb",
+            json!({ "on": true }),
+        )
+        .await;
+    assert!(quiet.status.is_success(), "{} {}", quiet.status, quiet.body);
+
+    // The day's records, written as the freeze writes them, only what the count reads in each: the queues each
+    // call waited in. The organisation's time zone is east of UTC, so its midnight is not UTC's: a record a
+    // second after it is today's, one a second before it is yesterday's, and so is the other organisation's.
+    let record = |waits: Value| json!({ "queues": waits });
+    let wait = |queue: &str, result: &str| json!({ "id": queue, "result": result });
+    let records = [
+        (
+            &office_id,
+            "+ interval '1 second'",
+            record(json!([wait(&sales, "answered")])),
+        ),
+        (
+            &office_id,
+            "+ interval '2 seconds'",
+            record(json!([wait(&sales, "abandoned")])),
+        ),
+        // One call that waited twice: failed over from Sales into it again, then broke out.
+        (
+            &office_id,
+            "+ interval '3 seconds'",
+            record(json!([
+                wait(&sales, "failed_over"),
+                wait(&sales, "broke_out")
+            ])),
+        ),
+        (
+            &office_id,
+            "+ interval '4 seconds'",
+            record(json!([wait(&sales, "answered")])),
+        ),
+        // A call that joined no queue.
+        (&office_id, "+ interval '5 seconds'", json!({})),
+        (
+            &office_id,
+            "- interval '1 second'",
+            record(json!([wait(&sales, "answered")])),
+        ),
+        (
+            &other_id,
+            "+ interval '6 seconds'",
+            record(json!([wait(&sales, "answered")])),
+        ),
+    ];
+    let connection = test.database.get().await.expect("connection");
+    for (tenant, offset, body) in records {
+        connection
+            .execute(
+                &format!(
+                    "INSERT INTO cdrs (call_id, tenant_id, started_at, ended_at, record)
+                     SELECT gen_random_uuid(), tenants.id, midnight - interval '1 minute', midnight {offset},
+                            $2::text::jsonb
+                     FROM tenants,
+                          LATERAL (SELECT date_trunc('day', now() AT TIME ZONE tenants.time_zone)
+                                          AT TIME ZONE tenants.time_zone AS midnight) AS local
+                     WHERE tenants.id = $1::text::uuid"
+                ),
+                &[&tenant.as_str(), &body.to_string()],
+            )
+            .await
+            .expect("a record");
+    }
+    let zone: String = connection
+        .query_one(
+            "SELECT time_zone FROM tenants WHERE id = $1::text::uuid",
+            &[&office_id.as_str()],
+        )
+        .await
+        .expect("the time zone")
+        .get(0);
+    assert_eq!(
+        zone, "Europe/Amsterdam",
+        "the organisation's midnight is not UTC's"
+    );
+    drop(connection);
+
+    let mut office =
+        office.where_the_cluster_holds(&["202"], &["203"], &["204"], QueueLine::default());
+    let read = office.get(QUEUE_STATUS).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    fits_the_document("/queues/status", &read);
+    assert_eq!(
+        read.body["queues"][0]["agents"],
+        json!({ "total": 7, "available": 1, "ringing": 1, "on_call": 1, "wrap_up": 1, "away": 2,
+                "logged_out": 1 }),
+        "201 is free, 202 on a call, 203 offered a caller, 204 wrapping up, 205 on a break, 206 on \
+         do-not-disturb and 207 not logged in"
+    );
+    assert_eq!(
+        read.body["queues"][0]["today"],
+        json!({ "entered": 5, "answered": 2, "abandoned": 1, "failed_over": 1 }),
+        "today's four calls of this organisation, five waits; yesterday's call and the other organisation's \
+         are not counted"
+    );
+    // The control for the states: the same agents, with nothing engaged in the cluster.
+    let mut office = office.where_the_cluster_says(&[], QueueLine::default());
+    assert_eq!(
+        office.get(QUEUE_STATUS).await.body["queues"][0]["agents"],
+        json!({ "total": 7, "available": 4, "ringing": 0, "on_call": 0, "wrap_up": 0, "away": 2,
+                "logged_out": 1 })
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn an_agent_on_do_not_disturb_is_not_available_in_the_queue_status() {
     use siphon_pbx_core::queue_lines::QueueLine;
     let test = TestDatabase::migrated().await.expect("test database");
@@ -57469,7 +57694,8 @@ async fn an_agent_on_do_not_disturb_is_not_available_in_the_queue_status() {
     let after = office.get(QUEUE_STATUS).await;
     assert_eq!(
         after.body["queues"][0]["agents"],
-        json!({ "total": 2, "available": 1 })
+        json!({ "total": 2, "available": 1, "ringing": 0, "on_call": 0, "wrap_up": 0, "away": 1,
+                "logged_out": 0 })
     );
     test.finish().await.expect("cleanup");
 }
@@ -58278,7 +58504,8 @@ async fn an_agent_on_a_break_is_not_available_in_the_queue_status() {
     let after = office.get(QUEUE_STATUS).await;
     assert_eq!(
         after.body["queues"][0]["agents"],
-        json!({ "total": 2, "available": 1 })
+        json!({ "total": 2, "available": 1, "ringing": 0, "on_call": 0, "wrap_up": 0, "away": 1,
+                "logged_out": 0 })
     );
     test.finish().await.expect("cleanup");
 }

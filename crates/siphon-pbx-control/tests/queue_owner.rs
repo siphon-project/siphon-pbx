@@ -22,7 +22,7 @@ use siphon_pbx_control::queues::{
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::cluster_busy::{Busy, BusyFuture, ClusterBusy, ClusterBusyReport};
 use siphon_pbx_core::instances::NodeId;
-use siphon_pbx_core::offer_claims::{ClaimFuture, OfferClaims};
+use siphon_pbx_core::offer_claims::{ClaimFuture, ClaimKind, Hold, OfferClaims};
 use siphon_pbx_core::queue_hop::{
     CallerPush, HopError, HopFuture, JoinGranted, OwnerRequest, Place, QueueEndpoint,
     QueueTransport, WireInput,
@@ -209,7 +209,7 @@ impl QueueLeases for NodeLeases {
 /// The agents' claims, as the table behind them behaves.
 #[derive(Default)]
 struct SharedClaims {
-    rows: Mutex<HashMap<String, (String, Instant)>>,
+    rows: Mutex<HashMap<String, (String, Instant, ClaimKind)>>,
 }
 
 struct NodeClaims {
@@ -227,13 +227,16 @@ impl OfferClaims for NodeClaims {
         Box::pin(async move {
             let now = Instant::now();
             let mut rows = locked(&self.shared.rows);
-            if let Some((holder, until)) = rows.get(extension)
+            if let Some((holder, until, _)) = rows.get(extension)
                 && *until > now
                 && holder != self.node
             {
                 return Ok(false);
             }
-            rows.insert(extension.to_owned(), (self.node.to_owned(), now + ttl));
+            rows.insert(
+                extension.to_owned(),
+                (self.node.to_owned(), now + ttl, ClaimKind::Offered),
+            );
             Ok(true)
         })
     }
@@ -243,7 +246,7 @@ impl OfferClaims for NodeClaims {
             let mut rows = locked(&self.shared.rows);
             if rows
                 .get(extension)
-                .is_some_and(|(holder, _)| holder == self.node)
+                .is_some_and(|(holder, _, _)| holder == self.node)
             {
                 rows.remove(extension);
             }
@@ -260,10 +263,11 @@ impl OfferClaims for NodeClaims {
         Box::pin(async move {
             let until = Instant::now() + duration;
             let mut rows = locked(&self.shared.rows);
-            let until = rows
-                .get(extension)
-                .map_or(until, |(_, existing)| (*existing).max(until));
-            rows.insert(extension.to_owned(), (self.node.to_owned(), until));
+            let (until, kind) = match rows.get(extension) {
+                Some((_, existing, kind)) if *existing > until => (*existing, *kind),
+                _ => (until, ClaimKind::WrapUp),
+            };
+            rows.insert(extension.to_owned(), (self.node.to_owned(), until, kind));
             Ok(())
         })
     }
@@ -272,7 +276,7 @@ impl OfferClaims for NodeClaims {
         &'a self,
         _: &'a TenantId,
         extensions: &'a [String],
-    ) -> ClaimFuture<'a, Vec<(String, jiff::Timestamp)>> {
+    ) -> ClaimFuture<'a, Vec<Hold>> {
         Box::pin(async move {
             // Only the length of what is left matters to a queue: how much of it, and when.
             let now = Instant::now();
@@ -281,11 +285,15 @@ impl OfferClaims for NodeClaims {
             Ok(extensions
                 .iter()
                 .filter_map(|extension| {
-                    let (_, until) = rows.get(extension)?;
+                    let (_, until, kind) = rows.get(extension)?;
                     let left = until.checked_duration_since(now)?;
                     base.checked_add(jiff::SignedDuration::try_from(left).ok()?)
                         .ok()
-                        .map(|until| (extension.clone(), until))
+                        .map(|until| Hold {
+                            extension: extension.clone(),
+                            kind: *kind,
+                            until,
+                        })
                 })
                 .collect())
         })

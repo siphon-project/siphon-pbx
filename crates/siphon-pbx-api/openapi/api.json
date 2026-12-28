@@ -15472,7 +15472,8 @@
           "name",
           "waiting",
           "longest_wait_secs",
-          "agents"
+          "agents",
+          "today"
         ],
         "additionalProperties": false,
         "properties": {
@@ -15497,7 +15498,12 @@
             "type": "object",
             "required": [
               "total",
-              "available"
+              "available",
+              "ringing",
+              "on_call",
+              "wrap_up",
+              "away",
+              "logged_out"
             ],
             "additionalProperties": false,
             "properties": {
@@ -15508,7 +15514,66 @@
               },
               "available": {
                 "type": "integer",
-                "description": "Those who could take a call now.",
+                "description": "Could take a call now. An agent resting after an unanswered offer is not left out.",
+                "minimum": 0
+              },
+              "ringing": {
+                "type": "integer",
+                "description": "Being offered a queue caller.",
+                "minimum": 0
+              },
+              "on_call": {
+                "type": "integer",
+                "description": "On a call; a voice bot holding as many calls as it may.",
+                "minimum": 0
+              },
+              "wrap_up": {
+                "type": "integer",
+                "description": "Wrapping up after a queue call.",
+                "minimum": 0
+              },
+              "away": {
+                "type": "integer",
+                "description": "On a break from the queue, on do-not-disturb, or with no phone, app or Teams line that can be reached; a voice bot the organisation does not have.",
+                "minimum": 0
+              },
+              "logged_out": {
+                "type": "integer",
+                "description": "Logs in to the queue and is not logged in.",
+                "minimum": 0
+              }
+            },
+            "description": "Every member is in exactly one of the counts after `total`, so they add up to it."
+          },
+          "today": {
+            "type": "object",
+            "description": "The waits on the call detail records of calls that ended today in the organisation's time zone. A record is made about 15 seconds after its call ends, and a caller still in the line is counted in `waiting`, not here.",
+            "required": [
+              "entered",
+              "answered",
+              "abandoned",
+              "failed_over"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "entered": {
+                "type": "integer",
+                "description": "Every wait, however it ended.",
+                "minimum": 0
+              },
+              "answered": {
+                "type": "integer",
+                "description": "An agent, a person or a voice bot, took the caller.",
+                "minimum": 0
+              },
+              "abandoned": {
+                "type": "integer",
+                "description": "The caller hung up while waiting.",
+                "minimum": 0
+              },
+              "failed_over": {
+                "type": "integer",
+                "description": "The queue's maximum wait passed, or nobody staffed it.",
                 "minimum": 0
               }
             }

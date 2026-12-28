@@ -8,6 +8,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The queue status says where each agent stands and how the day went.** `GET /api/v1/queues/status` (and the
+  operator's) adds `agents.ringing`, `on_call`, `wrap_up`, `away` and `logged_out`, which with `available` add up to
+  `total`, and `today` with `entered`, `answered`, `abandoned` and `failed_over`, counted from the call detail records
+  of calls that ended today in the organisation's time zone. Migration 0171 records whether an agent's claim is an
+  offer or a wrap-up.
 - **An agent logs in to their queues and takes a break from their own account.** A member who holds an extension in
   a queue can log it in, out and on a break, with an optional reason, from their You page or the same API routes with
   their session; they see and change only the extensions they hold, in the queues those are in. A new read,

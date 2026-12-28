@@ -1957,7 +1957,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
             142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158,
-            159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170,
+            159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171,
         ]
     );
     drop(connection);
@@ -4027,7 +4027,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
                 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-                156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170,
+                156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171,
             ]
         );
     }
@@ -44797,7 +44797,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-            156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170,
+            156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171,
         ]
     );
     drop(connection);
@@ -45201,7 +45201,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
             140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
-            157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170
+            157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -53322,6 +53322,73 @@ async fn a_claim_whose_holder_died_is_taken_over_once_it_has_expired() {
 }
 
 #[tokio::test]
+async fn a_claim_reads_as_an_offer_a_hold_as_a_wrap_up_and_a_hold_inside_a_longer_claim_keeps_its_kind()
+ {
+    use siphon_pbx_core::offer_claims::ClaimKind;
+    use std::time::Duration;
+    let (test, tenant, _) = set_up().await;
+    let node = claims_of(&test, "pbx-node-a");
+    let asked = vec!["201".to_owned(), "202".to_owned(), "203".to_owned()];
+    let kinds = || async {
+        let mut held: Vec<(String, ClaimKind)> = node
+            .holds(&tenant, &asked)
+            .await
+            .expect("holds")
+            .into_iter()
+            .map(|hold| (hold.extension, hold.kind))
+            .collect();
+        held.sort_by(|left, right| left.0.cmp(&right.0));
+        held
+    };
+    assert!(
+        node.claim(&tenant, "201", Duration::from_secs(30))
+            .await
+            .expect("claim")
+    );
+    node.hold(&tenant, "202", Duration::from_secs(30))
+        .await
+        .expect("hold");
+    // A row as the release before this one writes it: no kind given.
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO queue_agent_claims (tenant_id, extension, claimed_by, expires_at)
+             VALUES ($1::text::uuid, '203', 'pbx-node-old', now() + interval '30 seconds')",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("an older node's claim");
+    assert_eq!(
+        kinds().await,
+        vec![
+            ("201".to_owned(), ClaimKind::Offered),
+            ("202".to_owned(), ClaimKind::WrapUp),
+            ("203".to_owned(), ClaimKind::Offered),
+        ]
+    );
+    // A wrap-up shorter than the offer already there does not end it sooner, so the row is still that offer.
+    node.hold(&tenant, "201", Duration::from_secs(1))
+        .await
+        .expect("hold");
+    assert_eq!(kinds().await[0], ("201".to_owned(), ClaimKind::Offered));
+    // One that outlasts it is a wrap-up.
+    node.hold(&tenant, "201", Duration::from_secs(60))
+        .await
+        .expect("hold");
+    assert_eq!(kinds().await[0], ("201".to_owned(), ClaimKind::WrapUp));
+    // A node offering an agent its own hold is on takes the row as an offer.
+    assert!(
+        node.claim(&tenant, "202", Duration::from_secs(90))
+            .await
+            .expect("claim")
+    );
+    assert_eq!(kinds().await[1], ("202".to_owned(), ClaimKind::Offered));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_hold_keeps_other_nodes_off_an_agent_for_the_wrap_up_and_is_listed() {
     let (test, tenant, _) = set_up().await;
     let ended = claims_of(&test, "pbx-node-a");
@@ -53339,9 +53406,9 @@ async fn a_hold_keeps_other_nodes_off_an_agent_for_the_wrap_up_and_is_listed() {
     let held = other.holds(&tenant, &asked).await.expect("holds");
     assert_eq!(
         held.iter()
-            .map(|(name, _)| name.as_str())
+            .map(|hold| (hold.extension.as_str(), hold.kind))
             .collect::<Vec<_>>(),
-        vec!["201"],
+        vec![("201", siphon_pbx_core::offer_claims::ClaimKind::WrapUp)],
         "201 is wrapping up and 202 is not listed"
     );
     assert!(
