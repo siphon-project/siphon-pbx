@@ -10,9 +10,20 @@ Two questions, asked of siphon-rtp (the engine siphon-sip drives for siphon-pbx)
 
   (b) Did the engine keep memory? siphon-rtp exports jemalloc's `stats.allocated` as
       `siphon_rtp_jemalloc_allocated_bytes`: the live bytes the process holds, not its resident set, so the
-      page cache, free lists and fragmentation of the allocator do not move it. The gate takes it at zero
-      live calls after a warm-up burst, and again after each of two measured bursts of the same size. A burst
-      that leaked grows it by (bytes per call x calls); a burst that did not grows it by noise.
+      page cache and fragmentation of the allocator do not move it. The gate takes it at zero live calls
+      after a warm-up burst, and again after each of MEASURED_BURSTS measured bursts of the same size and
+      concurrency. A burst that leaked grows it by (bytes per call x calls); a burst that did not grows it by
+      noise, or by the bounded growth below.
+
+THE TREND, NOT ONE BURST. A leak is linear: every burst keeps the same bytes per call, the eighth as much as the
+first. What an engine keeps without leaking is bounded and flattens: its per-call tables and channel buffers grow
+to the peak of calls alive at once and do not shrink, and jemalloc's per-thread caches hold freed objects that
+still count as allocated. That shows as about a kilobyte a call on the early bursts and near zero after. Two
+bursts could not tell the two apart, and failed on the second: siphon-rtp 1.12.0 read 1085 and 1223 B a call
+over two bursts on an engine whose green runs swung from +2.3 KB to -1.7 KB a call between bursts. So the verdict
+is taken over the LATER HALF of the measured bursts only (the earlier half is the flattening, printed but not
+judged), and it is the median bytes per call there that is compared with the budget: a leak keeps every later
+burst above it, so its median is above it, while one burst's swing moves a median of four by nothing.
 
 PEAK CONCURRENCY. On engines before 1.0.0 the live-call table keeps each call inline in a hash-table slot of
 about 3.6 KB and a shard never shrinks, so memory retained after every call has drained scales with the PEAK number
@@ -23,23 +34,23 @@ as the measured bursts (and longer, so every shard has met it), and a flat resul
 
 WHAT THIS CAN AND CANNOT SEE. The engine's own 4 h soak (some 47 000 calls) found about 13 to 22 bytes
 retained per call in the offer, answer, delete path. This gate runs a few hundred calls, so that leak is far
-below it, and nothing here claims to catch it. A leak must show in BOTH measured bursts (the smaller of the
-two growths per call is what is compared with the budget), so one burst's drift cannot fail the gate alone
-and a one-off allocation cannot hide a real leak; a leak under the budget is invisible by construction. The
+below it, and nothing here claims to catch it. A leak must keep the median of the later bursts above the
+budget (see THE TREND above), so one burst's drift cannot fail the gate alone and a one-off allocation cannot
+hide a real leak; a leak under the budget is invisible by construction. The
 detection floor is therefore the budget, BUDGET_BYTES_PER_CALL below, on a burst of CALLS_PER_BURST: a leak of
 a few hundred bytes a call (the size of a forgotten session record, a buffer or a map entry per call) is caught,
 tens of bytes are not. The first CI run measured the idle jitter of one stage at up to ~79 KB and the two bursts'
 growth differing by ~300 KB (about 740 B a call at 400 calls) on a stack that leaks nothing it can see, which is why the
 budget is 1 KiB a call and not lower. (Offers are not counted: the answer_local path leaves siphon_rtp_offers_total at 0,
 so the burst is proven to have reached the engine by its deletes.) The noise actually measured on each run (the idle jitter of the three samples taken
-within one stage, and the two bursts' growth per call) is printed on the LEAK_GATE line, so the budget can be
+within one stage, and every burst's growth per call) is printed on the LEAK_GATE line, so the budget can be
 tightened from evidence and not from a guess.
 
 Subcommands, each reading the JSON readings telephony.sh writes (one object per line):
 
     leak_gate.py same    <earlier reading> <later reading>      exit 0 when the live registries agree and no call is in progress
     leak_gate.py stuck   <baseline reading> <later reading>     exit 1, naming each registry above its baseline
-    leak_gate.py judge   <calls> <budget> <warm-up> <burst 1> <burst 2>   exit 1 on a leak or on a burst that never reached the engine
+    leak_gate.py judge   <calls> <budget> <warm-up> <burst 1> ... <burst N>   exit 1 on a leak or on a burst that never reached the engine
 """
 
 import json
@@ -63,6 +74,10 @@ DELETES = "siphon_rtp_deletes_total"
 
 CALLS_PER_BURST = 400
 BUDGET_BYTES_PER_CALL = 1024
+# Eight, as siphon-rtp asked for to tell a linear leak from the bounded growth: four flatten, four are judged.
+MEASURED_BURSTS = 8
+# Fewer than this many judged bursts is no trend at all.
+MINIMUM_JUDGED_BURSTS = 2
 
 
 class GateError(Exception):
@@ -113,23 +128,29 @@ def counter(reading, name):
 
 
 def judge(stages, calls, budget):
-    """stages: three lists of readings (after warm-up, after burst 1, after burst 2), each taken at rest.
-    Returns the verdict as a dict; `leak` is True when both bursts grew by more than the budget per call, and
-    `unreached` lists any burst whose deletes the engine did not count, in which case the growth
+    """stages: the readings at rest after the warm-up and after each measured burst, in order. Returns the verdict
+    as a dict; `leak` is True when the median growth per call over the later half of the bursts is above the
+    budget, and `unreached` lists any burst whose deletes the engine did not count, in which case the growth
     proves nothing."""
-    if len(stages) != 3 or any(not stage for stage in stages):
-        raise GateError("the judgement needs three stages of at least one reading each")
+    bursts = len(stages) - 1
+    if bursts < 2 * MINIMUM_JUDGED_BURSTS or any(not stage for stage in stages):
+        raise GateError(
+            "the judgement needs the warm-up and at least %d bursts, each read at least once"
+            % (2 * MINIMUM_JUDGED_BURSTS)
+        )
     settled = [statistics.median(allocated(reading) for reading in stage) for stage in stages]
     jitter = [max(allocated(r) for r in stage) - min(allocated(r) for r in stage) for stage in stages]
-    growth = [settled[1] - settled[0], settled[2] - settled[1]]
+    growth = [after - before for before, after in zip(settled, settled[1:])]
     per_call = [value / calls for value in growth]
+    judged = per_call[bursts // 2:]
     unreached = []
-    for index in (0, 1):
+    for index in range(bursts):
         before, after = stages[index][-1], stages[index + 1][0]
         for name in (DELETES,):
             delta = counter(after, name) - counter(before, name)
             if delta < calls:
                 unreached.append({"burst": index + 1, "series": name, "delta": delta, "calls": calls})
+    median = statistics.median(judged)
     return {
         "calls_per_burst": calls,
         "budget_bytes_per_call": budget,
@@ -137,9 +158,11 @@ def judge(stages, calls, budget):
         "idle_jitter_bytes": jitter,
         "growth_bytes": growth,
         "bytes_per_call": [round(value, 2) for value in per_call],
-        "noise_bytes_per_call": round(abs(per_call[0] - per_call[1]), 2),
+        "judged_bursts": list(range(bursts // 2 + 1, bursts + 1)),
+        "judged_median_bytes_per_call": round(median, 2),
+        "noise_bytes_per_call": round(max(judged) - min(judged), 2),
         "unreached": unreached,
-        "leak": min(per_call) > budget,
+        "leak": median > budget,
     }
 
 
@@ -159,8 +182,8 @@ def main(argv):
             for name, base, now in found:
                 print("%s: %s, was %s before the burst" % (name, now, base))
             return 1 if found else 0
-        if command == "judge" and len(argv) == 7:
-            verdict = judge([read_stage(path) for path in argv[4:7]], int(argv[2]), float(argv[3]))
+        if command == "judge" and len(argv) >= 5:
+            verdict = judge([read_stage(path) for path in argv[4:]], int(argv[2]), float(argv[3]))
             print("LEAK_GATE %s" % json.dumps(verdict, sort_keys=True), flush=True)
             return 1 if verdict["leak"] or verdict["unreached"] else 0
     except (GateError, OSError, ValueError, KeyError, IndexError) as error:

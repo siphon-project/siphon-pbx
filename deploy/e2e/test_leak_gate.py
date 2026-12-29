@@ -31,15 +31,19 @@ def reading(allocated=50_000_000, sessions=0, offers=0, deletes=0, dialogs=0, in
     return {"engine": engine, "sip_dialogs": dialogs, "calls_started": 0, "calls_in_progress": in_progress}
 
 
-def stages(first, second, jitter=(0, 0, 0), calls=CALLS):
-    """The three stages of a run whose bursts grew the allocation by `first` and `second` bytes in total, each
-    stage read three times with `jitter` bytes of idle wobble, every burst counted by the engine."""
-    base = 50_000_000
-    levels = [base, base + first, base + first + second]
-    counted = [0, calls, 2 * calls]
+def stages(*per_call, jitter=0, calls=CALLS):
+    """The stages of a run whose measured bursts kept `per_call` bytes a call each, every stage read three times
+    with `jitter` bytes of idle wobble in the middle read, every burst counted by the engine. Bursts left out are
+    flat, so `stages(2048)` is eight bursts of which the first kept 2048 bytes a call."""
+    growth = list(per_call) + [0] * (leak_gate.MEASURED_BURSTS - len(per_call))
+    level = 50_000_000
+    levels = [level]
+    for value in growth:
+        level += value * calls
+        levels.append(level)
     return [
-        [reading(allocated=level + wobble, offers=count, deletes=count) for wobble in (0, jitter[index], 0)]
-        for index, (level, count) in enumerate(zip(levels, counted))
+        [reading(allocated=level + wobble, deletes=index * calls) for wobble in (0, jitter, 0)]
+        for index, level in enumerate(levels)
     ]
 
 
@@ -82,60 +86,91 @@ class Registries(unittest.TestCase):
 
 
 class Memory(unittest.TestCase):
-    def test_a_leak_of_a_couple_of_kilobytes_a_call_fails(self):
-        # 2048 bytes per call, in both bursts: what a forgotten per-call record looks like.
-        verdict = leak_gate.judge(stages(2048 * CALLS, 2048 * CALLS), CALLS, BUDGET)
+    def test_a_leak_of_a_couple_of_kilobytes_a_call_on_every_burst_fails(self):
+        # What a forgotten per-call record looks like: the same bytes kept by every burst, the eighth as the first.
+        verdict = leak_gate.judge(stages(*[2048] * 8), CALLS, BUDGET)
         self.assertTrue(verdict["leak"])
-        self.assertEqual(verdict["bytes_per_call"], [2048.0, 2048.0])
+        self.assertEqual(verdict["bytes_per_call"], [2048.0] * 8)
+        self.assertEqual(verdict["judged_bursts"], [5, 6, 7, 8])
 
-    def test_a_flat_engine_passes_with_a_positive_control_beside_it(self):
-        # The same arithmetic as the failing case above, so the pass is not a gate that never fails.
-        flat = leak_gate.judge(stages(3_000, -1_000, jitter=(800, 800, 800)), CALLS, BUDGET)
-        self.assertFalse(flat["leak"])
-        self.assertEqual(flat["unreached"], [])
-        leaky = leak_gate.judge(stages(3_000 + 2048 * CALLS, -1_000 + 2048 * CALLS), CALLS, BUDGET)
-        self.assertTrue(leaky["leak"])
+    def test_the_two_failing_runs_flatten_and_pass_beside_a_leak_of_the_same_start(self):
+        # The first two bursts of the runs that failed the two-burst gate (siphon-rtp 1.12.0, 2026-12-28 and
+        # 2026-12-29), then the flattening siphon-rtp's heap profile showed. The control is the same start with a
+        # real leak under it, so the pass is the rule and not a gate that cannot fail.
+        for name, start in (("2026-12-28", [1371.54, 1353.9]), ("2026-12-29", [1085.18, 1222.98])):
+            with self.subTest(run=name):
+                bounded = leak_gate.judge(stages(*start, 300, 80, 10, -40, 25, -15), CALLS, BUDGET)
+                self.assertFalse(bounded["leak"])
+                leaking = leak_gate.judge(
+                    stages(*[value + 1100 for value in start + [300, 80, 10, -40, 25, -15]]), CALLS, BUDGET
+                )
+                self.assertTrue(leaking["leak"])
 
-    def test_growth_in_one_burst_only_is_noise_and_does_not_fail(self):
-        verdict = leak_gate.judge(stages(2_000_000, 1_500), CALLS, BUDGET)
+    def test_a_green_runs_swing_between_bursts_passes(self):
+        # A green two-burst run grew a lot and gave most of it back: 2291.78 then -1658.44 bytes a call.
+        verdict = leak_gate.judge(stages(2291.78, -1658.44, 900, -700, 1500, -1200, 600, -300), CALLS, BUDGET)
+        self.assertFalse(verdict["leak"])
+
+    def test_growth_in_one_later_burst_only_is_noise_and_does_not_fail(self):
+        verdict = leak_gate.judge(stages(0, 0, 0, 0, 0, 5_000, 0, 0), CALLS, BUDGET)
         self.assertFalse(verdict["leak"])
         self.assertGreater(verdict["noise_bytes_per_call"], 1_000)
 
+    def test_the_earlier_half_is_reported_and_not_judged(self):
+        verdict = leak_gate.judge(stages(9_000, 9_000, 9_000, 9_000), CALLS, BUDGET)
+        self.assertFalse(verdict["leak"])
+        self.assertEqual(verdict["bytes_per_call"][:4], [9000.0] * 4)
+
     def test_a_leak_just_under_the_budget_is_not_seen_and_one_just_over_is(self):
-        under = leak_gate.judge(stages(BUDGET * CALLS, BUDGET * CALLS), CALLS, BUDGET)
-        over = leak_gate.judge(stages((BUDGET + 1) * CALLS, (BUDGET + 1) * CALLS), CALLS, BUDGET)
+        under = leak_gate.judge(stages(*[BUDGET] * 8), CALLS, BUDGET)
+        over = leak_gate.judge(stages(*[BUDGET + 1] * 8), CALLS, BUDGET)
         self.assertFalse(under["leak"])
         self.assertTrue(over["leak"])
 
     def test_the_twenty_byte_leak_of_the_four_hour_soak_is_below_the_floor(self):
         # Stated so the limit is on record and not implied: this gate does not catch it.
-        verdict = leak_gate.judge(stages(20 * CALLS, 20 * CALLS), CALLS, BUDGET)
+        verdict = leak_gate.judge(stages(*[20] * 8), CALLS, BUDGET)
         self.assertFalse(verdict["leak"])
 
     def test_a_stage_is_the_median_of_its_readings_so_one_odd_read_does_not_move_it(self):
-        three = stages(0, 0)
-        three[1][1]["engine"]["siphon_rtp_jemalloc_allocated_bytes"] += 50_000_000
-        verdict = leak_gate.judge(three, CALLS, BUDGET)
+        odd = stages()
+        odd[6][1]["engine"]["siphon_rtp_jemalloc_allocated_bytes"] += 50_000_000
+        verdict = leak_gate.judge(odd, CALLS, BUDGET)
         self.assertFalse(verdict["leak"])
-        self.assertGreater(verdict["idle_jitter_bytes"][1], 0)
+        self.assertGreater(verdict["idle_jitter_bytes"][6], 0)
 
     def test_a_burst_the_engine_did_not_count_is_reported_not_passed(self):
-        stalled = stages(0, 0)
-        for reading_after in stalled[2]:
-            reading_after["engine"]["siphon_rtp_deletes_total"] = CALLS  # burst 2 added none
+        stalled = stages()
+        for later in stalled[7:]:
+            for reading_after in later:
+                reading_after["engine"]["siphon_rtp_deletes_total"] -= CALLS  # burst 7 added none
         verdict = leak_gate.judge(stalled, CALLS, BUDGET)
-        self.assertEqual([entry["burst"] for entry in verdict["unreached"]], [2])
+        self.assertEqual([entry["burst"] for entry in verdict["unreached"]], [7])
         self.assertEqual(verdict["unreached"][0]["series"], leak_gate.DELETES)
+
+    def test_too_few_bursts_for_a_trend_are_an_error(self):
+        with self.assertRaises(leak_gate.GateError):
+            leak_gate.judge(stages()[:4], CALLS, BUDGET)
+        # The smallest run that is judged: four bursts, two of them in the later half.
+        self.assertFalse(leak_gate.judge(stages()[:5], CALLS, BUDGET)["leak"])
 
     def test_an_engine_that_cannot_read_its_allocator_is_an_error_not_a_flat_series(self):
         with self.assertRaises(leak_gate.GateError):
-            leak_gate.judge(stages(0, 0, calls=CALLS)[:2] + [[reading(allocated=0)]], CALLS, BUDGET)
+            leak_gate.judge(stages()[:-1] + [[reading(allocated=0)]], CALLS, BUDGET)
 
     def test_a_missing_allocator_series_is_an_error(self):
-        gone = stages(0, 0)
+        gone = stages()
         del gone[0][0]["engine"]["siphon_rtp_jemalloc_allocated_bytes"]
         with self.assertRaises(leak_gate.GateError):
             leak_gate.judge(gone, CALLS, BUDGET)
+
+
+class Wiring(unittest.TestCase):
+    def test_telephony_runs_as_many_bursts_as_the_gate_judges(self):
+        script = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "telephony.sh"), encoding="utf-8").read()
+        self.assertIn("\nleak_bursts=%d\n" % leak_gate.MEASURED_BURSTS, script)
+        self.assertIn("\nleak_budget=%d\n" % leak_gate.BUDGET_BYTES_PER_CALL, script)
+        self.assertIn("\nleak_calls=%d\n" % leak_gate.CALLS_PER_BURST, script)
 
 
 class CommandLine(unittest.TestCase):
@@ -153,10 +188,10 @@ class CommandLine(unittest.TestCase):
 
     def test_judge_exits_one_on_a_leak_and_zero_on_a_flat_run_and_prints_the_numbers(self):
         with tempfile.TemporaryDirectory() as directory:
-            for name, growth, expected in (("leaky", 2048 * CALLS, 1), ("flat", 100, 0)):
+            for name, per_call, expected in (("leaky", 2048, 1), ("flat", 0.25, 0)):
                 with self.subTest(name=name):
                     paths = [self.write(directory, "%s-%d" % (name, index), stage)
-                             for index, stage in enumerate(stages(growth, growth))]
+                             for index, stage in enumerate(stages(*[per_call] * 8))]
                     status, output = self.run_main("judge", CALLS, BUDGET, *paths)
                     self.assertEqual(status, expected)
                     self.assertTrue(output.startswith("LEAK_GATE {"))

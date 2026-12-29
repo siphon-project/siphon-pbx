@@ -2588,8 +2588,9 @@ if step 2 "leak: calls through the real engine leave no live registry behind and
 #
 #   (a) registries: after a burst, every engine gauge of what is alive, siphon-sip's open dialogs and
 #       siphon-pbx's calls in progress are back at their baseline within a deadline.
-#   (b) memory: siphon-rtp's jemalloc `stats.allocated` at rest after a warm-up burst, after a measured burst
-#       and after a second one. A leak must grow it in both, by more than the budget a call.
+#   (b) memory: siphon-rtp's jemalloc `stats.allocated` at rest after a warm-up burst and after each of eight
+#       measured bursts. A leak keeps the same bytes a call on every burst; what the engine keeps without leaking
+#       flattens. So the median growth a call over the later four is what is compared with the budget.
 #
 # The positive control comes first: a call kept up on purpose (the menu waits for a key nobody presses) must
 # put the registries above their baseline, and the drain check must refuse it, before any of the below can be
@@ -2598,6 +2599,8 @@ leak_gate="$here/leak_gate.py"
 leak_calls=400
 leak_budget=1024
 leak_warm_calls=240
+# leak_gate.py's MEASURED_BURSTS; test_leak_gate.py holds the two to the same number.
+leak_bursts=8
 
 # leak_reading: one JSON line of everything the gate reads, through the operator API and siphon-pbx's own
 # metrics: the engine's series, siphon-sip's open dialogs and siphon-pbx's calls.
@@ -2627,7 +2630,9 @@ leak_drained() {
 }
 
 # leak_rest <stage file>: waits until the stack is at rest (no call, registries unchanged for three seconds),
-# then reads three times two seconds apart into the stage file, which is what a memory figure is taken from.
+# then reads three times ten seconds apart into the stage file, which is what a memory figure is taken from. Ten,
+# not two: what jemalloc's thread caches hold just after a burst is released over seconds, and a figure taken
+# while it is still being given back reads as growth.
 leak_rest() {
   local _ settled=0
   leak_reading >"$work/leak-before.json"
@@ -2644,9 +2649,9 @@ leak_rest() {
   done
   [ "$settled" -ge 3 ] || fail "the stack never came to rest: $(cat "$work/leak-now.json")"
   : >"$1"
-  for _ in 1 2 3; do
+  for read in 1 2 3; do
     leak_reading >>"$1"
-    sleep 2
+    [ "$read" = 3 ] || sleep 10
   done
 }
 
@@ -2704,13 +2709,14 @@ leak_drained "$work/leak-baseline.json" "the held call has ended"
 leak_burst "$leak_warm_calls" warm
 leak_drained "$work/leak-baseline.json" "after the warm-up burst"
 leak_rest "$work/leak-stage-0.jsonl"
-for burst in 1 2; do
+leak_stages=("$work/leak-stage-0.jsonl")
+for burst in $(seq "$leak_bursts"); do
   leak_burst "$leak_calls" "measured-$burst"
   leak_drained "$work/leak-baseline.json" "after measured burst $burst"
   leak_rest "$work/leak-stage-$burst.jsonl"
+  leak_stages+=("$work/leak-stage-$burst.jsonl")
 done
-leak_verdict="$(python3 -I "$leak_gate" judge "$leak_calls" "$leak_budget" \
-  "$work/leak-stage-0.jsonl" "$work/leak-stage-1.jsonl" "$work/leak-stage-2.jsonl")" || {
+leak_verdict="$(python3 -I "$leak_gate" judge "$leak_calls" "$leak_budget" "${leak_stages[@]}")" || {
   printf '%s\n' "$leak_verdict" >&2
   fail "the media engine kept memory across the bursts, or a burst never reached it (see LEAK_GATE above)"
 }
