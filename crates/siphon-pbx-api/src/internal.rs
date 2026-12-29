@@ -549,6 +549,70 @@ async fn subscription(
     }
 }
 
+/// What siphon-sip's INVITE handler asks about an INVITE that matched no binding of its From's.
+#[derive(Debug, Deserialize)]
+struct InviteCallerQuery {
+    /// The address the INVITE came from, as siphon-sip saw it.
+    source_ip: String,
+    source_port: u16,
+    /// The transport it came over (`udp`, `tcp`, `tls`, `ws`, `wss`), in whatever case siphon-sip writes it.
+    transport: String,
+    /// The host of its From URI.
+    from_host: String,
+}
+
+/// `POST /internal/invite-caller`: whether siphon-sip's script challenges an INVITE that matched no binding
+/// of its From's, and under which realm. `200 {"challenge": "<realm>"}` or `200 {"pass": true}`; the script
+/// hands a call over unchallenged on any other answer, which is what it did before it asked.
+pub async fn invite_caller(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    use siphon_pbx_core::invite_callers::InviteCheck;
+    if !authorised(&state, &headers) {
+        return unauthorized();
+    }
+    let Ok(query) = serde_json::from_slice::<InviteCallerQuery>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(address) = query.source_ip.parse::<std::net::IpAddr>() else {
+        tracing::warn!(source = %query.source_ip, "an INVITE's caller was asked about an address that is not one");
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    // The shape the registrar records a binding's source in, as the call path writes it from a handover.
+    let binding = format!(
+        "sip:{}:{};transport={}",
+        query.source_ip,
+        query.source_port,
+        query.transport.to_ascii_lowercase()
+    );
+    match state
+        .invite_callers
+        .check(
+            Some(&binding),
+            Some(address),
+            &query.from_host,
+            jiff::Timestamp::now(),
+        )
+        .await
+    {
+        Ok(InviteCheck::Pass) => axum::Json(serde_json::json!({ "pass": true })).into_response(),
+        Ok(InviteCheck::Challenge { realm }) => {
+            tracing::info!(
+                source = %binding,
+                realm,
+                "an INVITE naming an organisation came on no registration's connection; challenging it"
+            );
+            axum::Json(serde_json::json!({ "challenge": realm })).into_response()
+        }
+        Err(error) => {
+            tracing::error!(%error, source = %binding, "deciding whether to challenge an INVITE failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 /// What siphon-sip's REGISTER handler asks once a phone's digest has passed: may the organisation the realm
 /// names take a registration from this address?
 #[derive(Debug, Deserialize)]

@@ -451,6 +451,37 @@ pub async fn extension_by_source(
     }))
 }
 
+/// Which extension an INVITE that answered a digest challenge is: `user` (the credential's identity, the
+/// extension number) of the organisation whose SIP domain is `realm`, while that extension may register.
+///
+/// What a phone calling on another connection than the one it registered on is named by (siphon-sip
+/// challenges it, since [`extension_by_source`] cannot tie it to a binding). The realm decides the
+/// organisation and nothing else does: siphon-sip verified the credential under that realm, against the
+/// `sip_credentials` view, which only holds a credential under its own organisation's SIP domain, so a
+/// credential of one organisation never names an extension of another.
+pub async fn extension_by_digest(
+    database: &Database,
+    user: &str,
+    realm: &str,
+) -> Result<Option<(TenantId, ExtensionId)>> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT tenants.id::text, extensions.number
+             FROM tenants JOIN extensions ON extensions.tenant_id = tenants.id
+             WHERE lower(tenants.sip_domain) = lower($2) AND extensions.number = $1
+               AND extensions.registration_allowed",
+            &[&user, &realm],
+        )
+        .await?;
+    Ok(row.map(|row| {
+        (
+            TenantId::new(row.get::<_, String>(0)),
+            ExtensionId::from(row.get::<_, String>(1)),
+        )
+    }))
+}
+
 /// Every extension of an organisation whose phone is registered right now on any live node, its live
 /// bindings gathered under it, by number.
 pub async fn list_extensions(

@@ -19,6 +19,26 @@ use crate::diversion::Received as Diverted;
 pub struct CallSource<'a> {
     pub binding: Option<&'a str>,
     pub address: Option<IpAddr>,
+    /// The extension the INVITE proved it is with a digest, when siphon-sip challenged it
+    /// ([`IncomingCall::authenticated`]).
+    pub authenticated: Option<Authenticated<'a>>,
+}
+
+/// Who an INVITE proved it is: the extension's digest credential, answered under its organisation's SIP
+/// domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Authenticated<'a> {
+    /// The credential's identity, the extension number (`sip_credentials.identity`).
+    pub user: &'a str,
+    /// The realm it was answered under: an organisation's SIP domain.
+    pub realm: &'a str,
+}
+
+/// [`Authenticated`], owned by the call it arrived with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Digest {
+    pub user: String,
+    pub realm: String,
 }
 
 /// The parts of a handed-over call a flow needs.
@@ -52,6 +72,11 @@ pub struct IncomingCall {
     /// their line's default is (TS 24.607 temporary presentation). See
     /// `siphon_pbx_core::call_context::presents`.
     pub caller_presents: bool,
+    /// The extension the INVITE authenticated as, when siphon-sip challenged it because it came on no
+    /// registration's connection (siphon-sip's script hands it over with `vars.auth_user` and
+    /// `vars.auth_realm`, set only after the digest passed). A SIP peer cannot write `vars`. Kept only when
+    /// the From names the same user, so a phone cannot prove one extension and call as another.
+    pub authenticated: Option<Digest>,
     /// Where the INVITE came from, written the way the registrar records a binding's source
     /// (`sip:<ip>:<port>;transport=<proto>`), so a call can be matched to the connection a phone
     /// registered on. `None` when the handover did not say.
@@ -182,6 +207,10 @@ impl IncomingCall {
         CallSource {
             binding: self.source.as_deref(),
             address: self.source_address,
+            authenticated: self.authenticated.as_ref().map(|digest| Authenticated {
+                user: &digest.user,
+                realm: &digest.realm,
+            }),
         }
     }
 }
@@ -233,6 +262,7 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
         .next()
         .and_then(|identity| uri_user(uri_and_parameters(&identity).0).flatten())
         .or_else(|| (!caller_number.is_empty()).then(|| caller_number.clone()));
+    let authenticated = authenticated(payload, &caller_number);
     Ok(IncomingCall {
         request_uri: ruri.to_owned(),
         asserted_caller,
@@ -253,8 +283,31 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
             .map(str::to_owned),
         web_call_token: web_call_token(payload, invite),
         web_call: None,
+        authenticated,
         source: source_of(payload),
         source_address: source_address_of(payload),
+    })
+}
+
+/// The digest identity siphon-sip's script handed the call over with, when its From names the same user.
+fn authenticated(payload: &serde_json::Value, caller_number: &str) -> Option<Digest> {
+    let vars = payload.get("vars")?;
+    let user = vars.get("auth_user")?.as_str()?.trim();
+    let realm = vars.get("auth_realm")?.as_str()?.trim();
+    if user.is_empty() || realm.is_empty() {
+        return None;
+    }
+    if user != caller_number {
+        tracing::warn!(
+            authenticated = user,
+            from = caller_number,
+            "an INVITE authenticated as one extension and names another in its From; not taken as either"
+        );
+        return None;
+    }
+    Some(Digest {
+        user: user.to_owned(),
+        realm: bare_host(realm),
     })
 }
 
@@ -536,6 +589,40 @@ mod tests {
     }
 
     const FROM: &str = "<sip:+15550142@example.com>;tag=1";
+
+    #[test]
+    fn the_digest_identity_the_script_handed_over_is_read_only_when_the_from_names_that_user() {
+        let mut handed = payload("sip:202@office.test", "<sip:201@office.test>;tag=1");
+        handed["vars"] = json!({ "auth_user": "201", "auth_realm": "Office.Test" });
+        let call = parse(&handed).expect("parses");
+        assert_eq!(
+            call.authenticated,
+            Some(Digest {
+                user: "201".to_owned(),
+                realm: "office.test".to_owned(),
+            })
+        );
+        assert_eq!(
+            call.source().authenticated,
+            Some(Authenticated {
+                user: "201",
+                realm: "office.test"
+            })
+        );
+        // Proving 201 and calling as 203 is neither.
+        let mut other = payload("sip:202@office.test", "<sip:203@office.test>;tag=1");
+        other["vars"] = handed["vars"].clone();
+        assert_eq!(parse(&other).expect("parses").authenticated, None);
+        // Nothing handed over, or half of it: nothing read.
+        let plain = payload("sip:202@office.test", "<sip:201@office.test>;tag=1");
+        assert_eq!(parse(&plain).expect("parses").authenticated, None);
+        let mut half = plain.clone();
+        half["vars"] = json!({ "auth_user": "201" });
+        assert_eq!(parse(&half).expect("parses").authenticated, None);
+        let mut empty = plain;
+        empty["vars"] = json!({ "auth_user": "", "auth_realm": "office.test" });
+        assert_eq!(parse(&empty).expect("parses").authenticated, None);
+    }
 
     #[test]
     fn a_calls_source_names_a_websocket_transport_as_the_registrar_writes_it() {
@@ -846,6 +933,7 @@ mod tests {
             CallSource {
                 binding: Some("sip:192.0.2.10:5060;transport=udp"),
                 address: Some("192.0.2.10".parse().expect("address")),
+                authenticated: None,
             }
         );
     }

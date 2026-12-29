@@ -944,6 +944,7 @@ pub async fn run_adopted(
     let handover = Handover {
         sip_call_id,
         call: IncomingCall {
+            authenticated: None,
             request_uri,
             dialled_number: Some(number.clone()),
             dialled_domain: None,
@@ -19873,6 +19874,7 @@ pub(crate) mod tests {
         Handover {
             sip_call_id: "e2e-1@example.invalid".to_owned(),
             call: IncomingCall {
+                authenticated: None,
                 request_uri: format!(
                     "sip:{}@office.test;user=phone",
                     dialled_number.unwrap_or_default()

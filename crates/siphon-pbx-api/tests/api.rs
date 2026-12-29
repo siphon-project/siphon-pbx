@@ -130,6 +130,7 @@ impl App {
             // Nobody is busy and no queue has a line until a test says so: the ordinary state of a node that
             // is not clustered and runs no queue.
             cluster_busy: Arc::new(siphon_pbx_core::cluster_busy::ClusterBusySlot::default()),
+            invite_callers: Arc::new(siphon_pbx_core::invite_callers::InviteCallersSlot::default()),
             queue_lines: Arc::new(siphon_pbx_core::queue_lines::QueueLinesSlot::default()),
             // No queue host behind the node-to-node queue routes: they refuse until one is set.
             queue_endpoint: Arc::new(siphon_pbx_core::queue_hop::QueueEndpointSlot::default()),
@@ -567,6 +568,23 @@ impl App {
             access_rules: Arc::new(siphon_pbx_core::access_rules::AccessRules::with_lifetime(
                 std::time::Duration::ZERO,
             )),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// This server, deciding whether to challenge an INVITE with `callers`.
+    fn asking_invite_callers(
+        &self,
+        callers: Arc<dyn siphon_pbx_core::invite_callers::InviteCallers>,
+    ) -> Self {
+        let state = AppState {
+            invite_callers: callers,
             ..self.state.clone()
         };
         Self {
@@ -9736,6 +9754,106 @@ async fn internal_routes_are_served_on_the_internal_listener_and_not_the_main_on
         StatusCode::NOT_FOUND,
         "a POST on the main listener: {}",
         main.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// What the INVITE-caller question was asked, and an answer that challenges only `office.test`.
+#[derive(Default)]
+struct ChallengingOffice {
+    asked: std::sync::Mutex<Vec<InviteQuestion>>,
+}
+
+/// The binding, the address and the From host one INVITE-caller question carried.
+type InviteQuestion = (Option<String>, Option<std::net::IpAddr>, String);
+
+impl siphon_pbx_core::invite_callers::InviteCallers for ChallengingOffice {
+    fn check<'a>(
+        &'a self,
+        binding: Option<&'a str>,
+        address: Option<std::net::IpAddr>,
+        from_host: &'a str,
+        _: jiff::Timestamp,
+    ) -> siphon_pbx_core::invite_callers::CheckFuture<'a> {
+        self.asked.lock().unwrap().push((
+            binding.map(str::to_owned),
+            address,
+            from_host.to_owned(),
+        ));
+        Box::pin(async move {
+            Ok(if from_host == "office.test" {
+                siphon_pbx_core::invite_callers::InviteCheck::Challenge {
+                    realm: from_host.to_owned(),
+                }
+            } else {
+                siphon_pbx_core::invite_callers::InviteCheck::Pass
+            })
+        })
+    }
+}
+
+/// siphon-sip asks, for an INVITE on no registration's connection, whether to challenge it: the route hands
+/// the decision the source in the registrar's own binding form and answers it as the script reads it. It is
+/// siphon-sip's alone, refuses a body it cannot read, and with nothing deciding yet lets every INVITE pass.
+#[tokio::test]
+async fn the_invite_caller_route_answers_the_scripts_question_in_the_binding_form() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let path = "/internal/invite-caller";
+    let ask = |from: &str| json!({ "source_ip": "198.51.100.7", "source_port": 51234, "transport": "TLS", "from_host": from });
+    // Nothing set: today's behaviour, every INVITE handed over unchallenged.
+    let mut unset = App::new(&test).with_registration_token("t0ken");
+    let passed = unset
+        .push(path, Some("t0ken"), false, ask("office.test"))
+        .await;
+    assert_eq!(passed.status, StatusCode::OK, "{}", passed.body);
+    assert_eq!(passed.body, json!({ "pass": true }));
+
+    let callers = Arc::new(ChallengingOffice::default());
+    let mut server = App::new(&test)
+        .with_registration_token("t0ken")
+        .asking_invite_callers(Arc::clone(&callers) as _);
+    for (token, origin) in [(None, false), (Some("nope"), false), (Some("t0ken"), true)] {
+        let refused = server.push(path, token, origin, ask("office.test")).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    }
+    for unreadable in [
+        json!({ "source_ip": "198.51.100.7" }),
+        json!({ "source_ip": "not an address", "source_port": 5060, "transport": "udp", "from_host": "office.test" }),
+    ] {
+        let refused = server.push(path, Some("t0ken"), false, unreadable).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    }
+    assert!(
+        callers.asked.lock().unwrap().is_empty(),
+        "a refused question reached the decision"
+    );
+
+    let challenged = server
+        .push(path, Some("t0ken"), false, ask("office.test"))
+        .await;
+    assert_eq!(challenged.status, StatusCode::OK, "{}", challenged.body);
+    assert_eq!(challenged.body, json!({ "challenge": "office.test" }));
+    // The positive control beside it: the same source naming another host passes.
+    let other = server
+        .push(path, Some("t0ken"), false, ask("elsewhere.test"))
+        .await;
+    assert_eq!(other.body, json!({ "pass": true }));
+    let asked = callers.asked.lock().unwrap().clone();
+    let address: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+    assert_eq!(
+        asked,
+        vec![
+            (
+                Some("sip:198.51.100.7:51234;transport=tls".to_owned()),
+                Some(address),
+                "office.test".to_owned()
+            ),
+            (
+                Some("sip:198.51.100.7:51234;transport=tls".to_owned()),
+                Some(address),
+                "elsewhere.test".to_owned()
+            ),
+        ]
     );
     test.finish().await.expect("cleanup");
 }

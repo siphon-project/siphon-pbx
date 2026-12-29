@@ -78,6 +78,7 @@ pub mod identity_providers;
 pub mod ims_lines;
 pub mod ims_registrations;
 pub mod instances;
+pub mod invite_callers;
 pub mod invite_email;
 pub mod invites;
 pub mod jose;

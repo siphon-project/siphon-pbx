@@ -161,10 +161,12 @@ mod tests {
         let first = CallSource {
             binding: Some("sip:192.0.2.10:41001;transport=tcp"),
             address: Some("192.0.2.10".parse().expect("address")),
+            authenticated: None,
         };
         let second = CallSource {
             binding: Some("sip:192.0.2.10:41002;transport=tcp"),
             address: Some("192.0.2.10".parse().expect("address")),
+            authenticated: None,
         };
         assert_eq!(tracked_as(first), tracked_as(second));
         assert_eq!(tracked_as(first), "192.0.2.10");
@@ -176,6 +178,7 @@ mod tests {
             tracked_as(CallSource {
                 binding: Some("sip:192.0.2.10:5060;transport=udp"),
                 address: None,
+                authenticated: None,
             }),
             "sip:192.0.2.10:5060;transport=udp"
         );

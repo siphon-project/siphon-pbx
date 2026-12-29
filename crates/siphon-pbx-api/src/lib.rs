@@ -207,6 +207,10 @@ pub struct AppState {
     /// Extension status block and a voice bot's destination state all read. Set once this state exists
     /// ([`ClusterBusyView`]); until then nobody is busy, which is what a node that is not clustered would say.
     pub cluster_busy: Arc<dyn siphon_pbx_core::cluster_busy::ClusterBusy>,
+    /// Whether siphon-sip's script should challenge an INVITE that came on no registration's connection, and
+    /// under which realm (`/internal/invite-caller`). The call resolver, set once it exists; until then every
+    /// INVITE passes.
+    pub invite_callers: Arc<dyn siphon_pbx_core::invite_callers::InviteCallers>,
     /// How long the lines of the queues this node runs are, which a voice bot's destination state adds to the
     /// other nodes' (`cluster_queues`). Shared with the live adapter's queue host.
     pub queue_lines: Arc<dyn siphon_pbx_core::queue_lines::QueueLines>,
@@ -474,6 +478,9 @@ pub(crate) fn internal_router() -> Router<AppState> {
             "/internal/registration-access",
             post(internal::registration_access),
         )
+        // Whether an INVITE that came on no registration's connection is challenged, and under which realm,
+        // asked by the script before it hands the call over.
+        .route("/internal/invite-caller", post(internal::invite_caller))
         // The Arnacon app listener's auth and wake webhooks.
         .route("/internal/arnacon/auth", post(internal::arnacon::auth))
         .route("/internal/arnacon/wake", post(internal::arnacon::wake))

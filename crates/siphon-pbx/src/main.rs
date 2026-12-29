@@ -1169,6 +1169,10 @@ async fn serve(
             registration.node.clone(),
         ));
     let cluster_busy = Arc::new(siphon_pbx_core::cluster_busy::ClusterBusySlot::default());
+    // Whether siphon-sip's script challenges an INVITE that came on no registration's connection: the call
+    // resolver's answer, set once it is built below; until then (and on a node without telephony) every INVITE
+    // passes.
+    let invite_callers = Arc::new(siphon_pbx_core::invite_callers::InviteCallersSlot::default());
     // The queue host's own lines, for the voice bot's destination state. The API's state is built before the
     // host is reachable, so it holds a slot the host is put in.
     let queue_lines = Arc::new(siphon_pbx_core::queue_lines::QueueLinesSlot::default());
@@ -1241,6 +1245,51 @@ async fn serve(
             let slot = Arc::new(siphon_pbx_control::originate::ControlSlot::default());
             // Where a call's actor finds the originator, which is built from these services and so set below.
             let originate_slot = Arc::new(siphon_pbx_control::originate::OriginateSlot::default());
+            // Built once and shared: the calls resolve through it, and the INVITE check siphon-sip's script asks
+            // (`/internal/invite-caller`) reads the same trusted networks.
+            let resolver = Arc::new(
+                DatabaseResolver::new(
+                    database.clone(),
+                    Arc::clone(&trunk_hosts),
+                    voice_runtime.clone(),
+                    siphon_pbx_control::resolve::IscPolicy {
+                        trusted: config.isc.trusted_networks(),
+                        unknown_served_user: config.isc.unknown_served_user,
+                        own_host: config.isc.own_host().to_owned(),
+                    },
+                )
+                .with_teams(siphon_pbx_control::resolve::TeamsPolicy::from_config(
+                    &config.teams,
+                ))
+                // An extension bound to an Arnacon identity rings its app under the listener's domain.
+                .with_arnacon(config.arnacon.domain())
+                .with_whatsapp(siphon_pbx_control::resolve::WhatsAppPolicy::from_config(
+                    &config.whatsapp,
+                ))
+                .with_access_rules(Arc::clone(&access_rules))
+                .with_geo(Arc::clone(&geo))
+                // A digest trunk's password is opened per call, into the legs that go to its carrier, and a WhatsApp
+                // number's SIP password for the one call that places a call from it.
+                .with_master_key(master_key.clone())
+                // The same cluster-wide answer the queues read, so an Extension status block sees an
+                // extension on a call the other node carries as busy.
+                .with_cluster_busy(Arc::clone(&cluster_busy)
+                    as Arc<dyn siphon_pbx_core::cluster_busy::ClusterBusy>)
+                // This node among the others on its database. The hop key is derived from the
+                // master key every node of one deployment shares, so there is no second secret to keep
+                // in step; without one no hop is sent or accepted.
+                .with_cluster(siphon_pbx_control::resolve::ClusterPolicy::new(
+                    registration.node.clone(),
+                    config.cluster_address,
+                    config.cluster_networks(),
+                    master_key
+                        .as_deref()
+                        .map(siphon_pbx_core::cluster_hop::HopKey::derive),
+                )),
+            );
+            invite_callers
+                .set(Arc::clone(&resolver)
+                    as Arc<dyn siphon_pbx_core::invite_callers::InviteCallers>);
             let services = Services {
                 recordings: Arc::new(siphon_pbx_control::recordings::DatabaseRecordings::new(
                     database.clone(),
@@ -1255,48 +1304,8 @@ async fn serve(
                     Arc::clone(&geo),
                     Arc::clone(&access_rules),
                 )),
-                resolver: Arc::new(
-                    DatabaseResolver::new(
-                        database.clone(),
-                        Arc::clone(&trunk_hosts),
-                        voice_runtime.clone(),
-                        siphon_pbx_control::resolve::IscPolicy {
-                            trusted: config.isc.trusted_networks(),
-                            unknown_served_user: config.isc.unknown_served_user,
-                            own_host: config.isc.own_host().to_owned(),
-                        },
-                    )
-                    .with_teams(siphon_pbx_control::resolve::TeamsPolicy::from_config(
-                        &config.teams,
-                    ))
-                    // An extension bound to an Arnacon identity rings its app under the listener's domain.
-                    .with_arnacon(config.arnacon.domain())
-                    .with_whatsapp(siphon_pbx_control::resolve::WhatsAppPolicy::from_config(
-                        &config.whatsapp,
-                    ))
-                    .with_access_rules(Arc::clone(&access_rules))
-                    .with_geo(Arc::clone(&geo))
-                    // A digest trunk's password is opened per call, into the legs that go to its carrier, and a WhatsApp
-                    // number's SIP password for the one call that places a call from it.
-                    .with_master_key(master_key.clone())
-                    // The same cluster-wide answer the queues read, so an Extension status block sees an
-                    // extension on a call the other node carries as busy.
-                    .with_cluster_busy(Arc::clone(&cluster_busy)
-                        as Arc<dyn siphon_pbx_core::cluster_busy::ClusterBusy>)
-                    // This node among the others on its database. The hop key is derived from the
-                    // master key every node of one deployment shares, so there is no second secret to keep
-                    // in step; without one no hop is sent or accepted.
-                    .with_cluster(
-                        siphon_pbx_control::resolve::ClusterPolicy::new(
-                            registration.node.clone(),
-                            config.cluster_address,
-                            config.cluster_networks(),
-                            master_key
-                                .as_deref()
-                                .map(siphon_pbx_core::cluster_hop::HopKey::derive),
-                        ),
-                    ),
-                ),
+                resolver: Arc::clone(&resolver)
+                    as Arc<dyn siphon_pbx_control::resolve::FlowResolver>,
                 overrides: Arc::new(siphon_pbx_control::overrides::DatabaseOverrides::new(
                     database.clone(),
                 )),
@@ -1610,6 +1619,8 @@ async fn serve(
         live_call_registry,
         cluster_busy: Arc::clone(&cluster_busy)
             as Arc<dyn siphon_pbx_core::cluster_busy::ClusterBusy>,
+        invite_callers: Arc::clone(&invite_callers)
+            as Arc<dyn siphon_pbx_core::invite_callers::InviteCallers>,
         queue_lines: Arc::clone(&queue_lines) as Arc<dyn siphon_pbx_core::queue_lines::QueueLines>,
         queue_endpoint: Arc::clone(&queue_endpoint)
             as Arc<dyn siphon_pbx_core::queue_hop::QueueEndpoint>,

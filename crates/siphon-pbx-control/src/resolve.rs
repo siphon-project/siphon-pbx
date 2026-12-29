@@ -20,6 +20,7 @@ use siphon_pbx_core::db::Database;
 use siphon_pbx_core::geo::{Dimension, Geo, Placement, Verdict};
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::ims_lines::{self, ImsLine, ServedIdentity};
+use siphon_pbx_core::invite_callers::{CheckFuture, InviteCallers, InviteCheck};
 use siphon_pbx_core::trunk_hosts::TrunkHosts;
 use siphon_pbx_core::voice_bot_media::BotMedia;
 use siphon_pbx_core::voice_bots::VoiceRuntime;
@@ -1795,6 +1796,32 @@ impl DatabaseResolver {
         )
     }
 
+    /// Which of the organisations' phones is calling, if one is: the extension that registered the
+    /// connection the INVITE arrived on, or else the one the INVITE proved it is with a digest.
+    ///
+    /// **The digest is the second way, for a phone on another connection.** A phone that opened a new
+    /// connection for its call (a softphone that resolved the SIP domain again and reached the other node,
+    /// or one whose connection dropped) matches no binding, and siphon-sip's script challenges exactly that
+    /// INVITE and hands the call over with the identity it proved. The organisation is the realm's and the
+    /// extension must be one of it that may register ([`registrations::extension_by_digest`]).
+    async fn caller_of(
+        &self,
+        source: CallSource<'_>,
+    ) -> Result<Option<(TenantId, ExtensionId)>, siphon_pbx_core::Error> {
+        if let Some(binding) = source.binding
+            && let Some(caller) =
+                registrations::extension_by_source(&self.database, binding).await?
+        {
+            return Ok(Some(caller));
+        }
+        match source.authenticated {
+            Some(digest) => {
+                registrations::extension_by_digest(&self.database, digest.user, digest.realm).await
+            }
+            None => Ok(None),
+        }
+    }
+
     /// What a dialled number leads to, before [`FlowResolver::resolve`] refuses a disabled organisation's.
     async fn resolve_any(
         &self,
@@ -1824,14 +1851,7 @@ impl DatabaseResolver {
         // with the configured networks, or an operator who named a range that holds a phone) places its calls
         // as the organisation's phone, and Meta registers nothing. Asked only for a source inside the
         // networks, so an ordinary call costs no lookup for it.
-        if self.whatsapp.is_from_meta(source.address)
-            && !match source.binding {
-                Some(binding) => registrations::extension_by_source(&self.database, binding)
-                    .await?
-                    .is_some(),
-                None => false,
-            }
-        {
+        if self.whatsapp.is_from_meta(source.address) && self.caller_of(source).await?.is_none() {
             return self.resolve_whatsapp(number, now).await;
         }
         // ── A call an S-CSCF handed over on ISC, settled before anything reads the source.
@@ -1849,13 +1869,11 @@ impl DatabaseResolver {
         // Who is calling is settled first, because two branches below need it: it decides which
         // organisation an internal number is looked up in, and it is the gate on a call going out at
         // all, which is the one branch that spends money. The only thing that says who is calling is
-        // the connection the INVITE arrived on. A phone that dials `sip:202@<the server's address>`
-        // instead of the organisation's SIP domain is still calling 202, and a Request-URI host is
-        // the sender's to write anyway.
-        let caller = match source.binding {
-            Some(binding) => registrations::extension_by_source(&self.database, binding).await?,
-            None => None,
-        };
+        // the connection the INVITE arrived on, or the digest it answered when it came on another one
+        // ([`DatabaseResolver::caller_of`]). A phone that dials `sip:202@<the server's address>` instead of
+        // the organisation's SIP domain is still calling 202, and a Request-URI host is the sender's to
+        // write anyway.
+        let caller = self.caller_of(source).await?;
         // **Over WebSocket, only a registered browser or a web-call token reaches a flow.** WebSocket is how a
         // browser calls, and a page on the internet can open one to this PBX and dial any number a flow claims;
         // a carrier delivering a DID does not come that way. A WebSocket source that is no registration's is
@@ -2297,6 +2315,85 @@ impl LiveFlows for DatabaseResolver {
     }
 }
 
+impl DatabaseResolver {
+    /// Whether a call from `address` comes from a source this deployment trusts for what it is: an S-CSCF,
+    /// Microsoft's Teams edge, Meta's, or another node of the cluster. Such a call is routed by that trust and
+    /// is never asked for a phone's credential, whatever its From names (a hop carries the caller's own
+    /// address-of-record in it).
+    fn is_trusted_peer(&self, address: Option<std::net::IpAddr>) -> bool {
+        let Some(address) = address else {
+            return false;
+        };
+        self.isc.trusts(Some(address))
+            || self.whatsapp.is_from_meta(Some(address))
+            || self
+                .teams
+                .trusted
+                .iter()
+                .any(|network| network.contains(address))
+            || self
+                .cluster
+                .networks
+                .iter()
+                .any(|network| network.contains(address))
+    }
+
+    /// The answer of [`InviteCallers::check`], see there.
+    async fn invite_check(
+        &self,
+        binding: Option<&str>,
+        address: Option<std::net::IpAddr>,
+        from_host: &str,
+        now: Timestamp,
+    ) -> Result<InviteCheck, siphon_pbx_core::Error> {
+        // Already a phone's own connection: the call is that phone's, and nothing is asked.
+        if let Some(binding) = binding
+            && registrations::extension_by_source(&self.database, binding)
+                .await?
+                .is_some()
+        {
+            return Ok(InviteCheck::Pass);
+        }
+        if self.is_trusted_peer(address) {
+            return Ok(InviteCheck::Pass);
+        }
+        // A carrier may well write our domain in its From. While a trunk's host name is not resolved yet any
+        // source may be that carrier, and is treated as one, as the call path does: challenging a carrier
+        // would fail every call it delivers, and the phone's call is then answered as it was before.
+        if let Some(address) = address
+            && !matches!(
+                trunks::peer_at(&self.database, &self.trunk_hosts, address, now).await?,
+                trunks::PeerAt::Stranger
+            )
+        {
+            return Ok(InviteCheck::Pass);
+        }
+        let Ok(host) = Hostname::parse(from_host) else {
+            return Ok(InviteCheck::Pass);
+        };
+        Ok(
+            match tenants::with_sip_domain(&self.database, &host).await? {
+                Some(_) => InviteCheck::Challenge {
+                    realm: host.as_str().to_owned(),
+                },
+                None => InviteCheck::Pass,
+            },
+        )
+    }
+}
+
+impl InviteCallers for DatabaseResolver {
+    fn check<'a>(
+        &'a self,
+        binding: Option<&'a str>,
+        address: Option<std::net::IpAddr>,
+        from_host: &'a str,
+        now: Timestamp,
+    ) -> CheckFuture<'a> {
+        Box::pin(self.invite_check(binding, address, from_host, now))
+    }
+}
+
 impl FlowResolver for DatabaseResolver {
     fn resolve<'a>(
         &'a self,
@@ -2374,11 +2471,7 @@ impl FlowResolver for DatabaseResolver {
 
     fn peer<'a>(&'a self, source: CallSource<'a>, now: Timestamp) -> PeerFuture<'a> {
         Box::pin(async move {
-            if let Some(binding) = source.binding
-                && registrations::extension_by_source(&self.database, binding)
-                    .await?
-                    .is_some()
-            {
+            if self.caller_of(source).await?.is_some() {
                 return Ok(Peer::Known);
             }
             // Meta is a peer this deployment was told to expect, so a call of its that reaches no flow is

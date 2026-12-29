@@ -116,6 +116,7 @@ fn arriving_from(binding: &str) -> CallSource<'_> {
     CallSource {
         binding: Some(binding),
         address: Some(address),
+        authenticated: None,
     }
 }
 
@@ -1667,6 +1668,258 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
     // A call out is its caller's: the member holding 203 finds it in their own call log.
     assert_eq!(placed_by(&resolution), Some("203"));
 
+    test.finish().await.expect("cleanup");
+}
+
+/// A call that came on no registration's connection, from `address`, carrying the identity siphon-sip's
+/// script proved with a digest.
+fn authenticated_from<'a>(binding: &'a str, user: &'a str, realm: &'a str) -> CallSource<'a> {
+    CallSource {
+        authenticated: Some(siphon_pbx_control::incoming::Authenticated { user, realm }),
+        ..arriving_from(binding)
+    }
+}
+
+#[tokio::test]
+async fn a_phone_calling_on_another_connection_is_its_extension_once_it_answered_the_digest_and_only_in_its_realm()
+ {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = resolver_for(database);
+    let other = tenants::create(
+        database,
+        &operator,
+        &Organisation {
+            name: "Other Office".to_owned(),
+            time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+        },
+        &a_plan(),
+    )
+    .await
+    .expect("organisation");
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &other,
+        Some(&Hostname::parse("other.test").unwrap()),
+    )
+    .await
+    .expect("their SIP domain");
+    for number in ["203", "204"] {
+        extensions::create(
+            database,
+            Actor::Operator(&operator),
+            &tenant,
+            &NewExtension {
+                number: ExtensionId::from(number),
+                name: "Alex Morgan".to_owned(),
+                voicemail: true,
+            },
+        )
+        .await
+        .expect("extension");
+    }
+    // 203 registered on one connection and calls on another: no binding has this source.
+    let elsewhere = "sip:198.51.100.7:51234;transport=tls";
+    unknown_to_a_stranger(
+        &resolver
+            .resolve(
+                "202",
+                Some("office.test"),
+                arriving_from(elsewhere),
+                None,
+                None,
+                now(),
+            )
+            .await
+            .expect("resolve"),
+    );
+    // Having answered the challenge under the organisation's SIP domain, it is 203 calling 202.
+    let resolution = resolver
+        .resolve(
+            "202",
+            Some("office.test"),
+            authenticated_from(elsewhere, "203", "office.test"),
+            None,
+            None,
+            now(),
+        )
+        .await
+        .expect("resolve");
+    rings_the_extension(&resolution, &tenant, "202", CallerOrigin::RegisteredPhone);
+    assert_eq!(placed_by(&resolution), Some("203"));
+    // The realm names the organisation, so the same identity under another organisation's domain is not
+    // this one's 203, and the other organisation has no 203 at all.
+    unknown_to_a_stranger(
+        &resolver
+            .resolve(
+                "202",
+                Some("office.test"),
+                authenticated_from(elsewhere, "203", "other.test"),
+                None,
+                None,
+                now(),
+            )
+            .await
+            .expect("resolve"),
+    );
+    // An extension that may not register places no call by digest either.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE extensions SET registration_allowed = false WHERE number = '204'",
+            &[],
+        )
+        .await
+        .expect("bar 204");
+    unknown_to_a_stranger(
+        &resolver
+            .resolve(
+                "202",
+                Some("office.test"),
+                authenticated_from(elsewhere, "204", "office.test"),
+                None,
+                None,
+                now(),
+            )
+            .await
+            .expect("resolve"),
+    );
+    // A call that dials no number is owed an answer once its phone is known by its digest.
+    assert_eq!(
+        resolver
+            .peer(authenticated_from(elsewhere, "203", "office.test"), now())
+            .await
+            .expect("peer"),
+        Peer::Known
+    );
+    assert_eq!(
+        resolver
+            .peer(arriving_from(elsewhere), now())
+            .await
+            .expect("peer"),
+        Peer::Stranger
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_invite_naming_an_organisation_on_no_phones_connection_is_challenged_and_a_trusted_peers_is_not()
+ {
+    use siphon_pbx_core::invite_callers::{InviteCallers, InviteCheck};
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let other = tenants::create(
+        database,
+        &operator,
+        &Organisation {
+            name: "Other Office".to_owned(),
+            time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+        },
+        &a_plan(),
+    )
+    .await
+    .expect("organisation");
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &other,
+        Some(&Hostname::parse("other.test").unwrap()),
+    )
+    .await
+    .expect("their SIP domain");
+    carrier_on(
+        database,
+        &operator,
+        &tenant,
+        "Their carrier",
+        "192.0.2.5",
+        &["192.0.2.0/24"],
+    )
+    .await;
+    let phone = "sip:198.51.100.7:47811;transport=tls";
+    registrations::record_extension(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:203@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:203@198.51.100.7:47811;transport=tls".to_owned(),
+                source: Some(phone.to_owned()),
+                expires_secs: 120,
+                auth_username: None,
+            }],
+        },
+    )
+    .await
+    .expect("record");
+    let network =
+        |text: &str| siphon_pbx_core::trunks::SourceNetwork::parse(text).expect("network");
+    let hosts = Arc::new(TrunkHosts::default());
+    hosts.install(trunk_hosts::Resolved::new(now(), [], 0));
+    let resolver = DatabaseResolver::new(
+        database.clone(),
+        hosts,
+        None,
+        IscPolicy {
+            trusted: vec![network("203.0.113.10")],
+            ..IscPolicy::default()
+        },
+    )
+    .with_cluster(siphon_pbx_control::resolve::ClusterPolicy::new(
+        siphon_pbx_core::instances::NodeId::default(),
+        None,
+        vec![network("203.0.113.20")],
+        None,
+    ));
+    let check = |binding: &'static str, from: &'static str| {
+        let address = binding
+            .trim_start_matches("sip:")
+            .split(':')
+            .next()
+            .and_then(|address| address.parse().ok());
+        let resolver = &resolver;
+        async move {
+            resolver
+                .check(Some(binding), address, from, now())
+                .await
+                .expect("check")
+        }
+    };
+    let challenge = |realm: &str| InviteCheck::Challenge {
+        realm: realm.to_owned(),
+    };
+    // A phone on a connection nobody registered, naming an organisation: asked to prove which phone it is,
+    // under that organisation's own domain, whichever one it names.
+    let elsewhere = "sip:198.51.100.7:51234;transport=tls";
+    assert_eq!(
+        check(elsewhere, "office.test").await,
+        challenge("office.test")
+    );
+    assert_eq!(
+        check(elsewhere, "Other.Test").await,
+        challenge("other.test")
+    );
+    // The same connection the phone registered on: already its call, nothing asked.
+    assert_eq!(check(phone, "office.test").await, InviteCheck::Pass);
+    // A carrier, an S-CSCF and another node may write our domain in their From and are never challenged.
+    assert_eq!(
+        check("sip:192.0.2.9:5060;transport=udp", "office.test").await,
+        InviteCheck::Pass
+    );
+    assert_eq!(
+        check("sip:203.0.113.10:5060;transport=udp", "office.test").await,
+        InviteCheck::Pass
+    );
+    assert_eq!(
+        check("sip:203.0.113.20:5060;transport=udp", "office.test").await,
+        InviteCheck::Pass
+    );
+    // A stranger naming none of our domains is left to be dropped as before.
+    assert_eq!(check(elsewhere, "example.com").await, InviteCheck::Pass);
+    assert_eq!(check(elsewhere, "not a host").await, InviteCheck::Pass);
     test.finish().await.expect("cleanup");
 }
 
@@ -3928,6 +4181,7 @@ fn from_the_s_cscf() -> CallSource<'static> {
     CallSource {
         binding: Some("sip:192.0.2.30:5060;transport=udp"),
         address: Some(S_CSCF.parse().expect("address")),
+        authenticated: None,
     }
 }
 
@@ -3992,6 +4246,7 @@ async fn a_terminating_call_from_the_s_cscf_rings_the_served_users_extension_and
     let stranger = CallSource {
         binding: Some("sip:203.0.113.66:5060;transport=udp"),
         address: Some("203.0.113.66".parse().expect("address")),
+        authenticated: None,
     };
     let resolution = resolver
         .resolve(
@@ -5198,6 +5453,7 @@ fn from_microsoft() -> CallSource<'static> {
     CallSource {
         binding: Some("sip:52.112.0.10:5061;transport=tls"),
         address: Some(MICROSOFT.parse().expect("address")),
+        authenticated: None,
     }
 }
 
@@ -5302,6 +5558,7 @@ async fn a_call_from_teams_rings_a_colleague_as_the_bound_extension_and_from_any
     let stranger = CallSource {
         binding: Some("sip:203.0.113.66:5061;transport=tls"),
         address: Some("203.0.113.66".parse().expect("address")),
+        authenticated: None,
     };
     unknown_to_a_stranger(
         &resolver
@@ -5849,6 +6106,7 @@ async fn a_phone_on_another_node_is_rung_with_a_hop_that_node_accepts_only_from_
     let from_a = CallSource {
         binding: None,
         address: Some(address_a),
+        authenticated: None,
     };
     assert_eq!(
         resolver_b
@@ -6212,6 +6470,7 @@ async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alon
     let from_b = CallSource {
         binding: None,
         address: Some(address_b),
+        authenticated: None,
     };
     let hop = owner.signer.sign("+15550100", Some("+15550123"), false);
     let HopVerdict::CallOut(placing) = resolver_a
@@ -6257,6 +6516,7 @@ async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alon
     let from_a = CallSource {
         binding: None,
         address: Some(address_a),
+        authenticated: None,
     };
     let signed_by = |node: &instances::NodeId, organisation: &str| {
         TrunkHopSigner::new(
