@@ -131,7 +131,8 @@ const REGISTRATION_MAX_EXPIRES_VARIABLE: &str = "SIPHON_PBX_REGISTRATION_MAX_EXP
 const INBOUND_MAX_CONCURRENT_CALLS_VARIABLE: &str = "SIPHON_PBX_INBOUND_MAX_CONCURRENT_CALLS";
 /// What sets the deployment-wide ceiling on new calls in per second. Unset or blank is none.
 const INBOUND_MAX_CALLS_PER_SECOND_VARIABLE: &str = "SIPHON_PBX_INBOUND_MAX_CALLS_PER_SECOND";
-/// Where the compose file mounts the minimal REGISTER script. Calls need no script (`control.inbound`).
+/// Where the compose file mounts the minimal REGISTER script, which also hands every INVITE over and challenges one
+/// on a connection no phone registered on.
 const SCRIPT_PATH: &str = "/etc/siphon/scripts/pbx_register.py";
 /// The login role siphon-sip's credential backend connects as: a member of `siphon_sip_auth`, which can
 /// read only the `siphon_pbx.sip_credentials` view. Its password is generated into the `sip_auth_password` secret.

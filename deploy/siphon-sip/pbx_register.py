@@ -1,14 +1,14 @@
 # siphon-pbx's REGISTER and SUBSCRIBE handler — the one, minimal script in the deployment.
 #
-# Calls need no script: `control.inbound` hands every INVITE to siphon-pbx over the control plane.
+# Calls are siphon-pbx's: every INVITE is handed to it over the control plane. The one thing this script
+# adds is a digest for a phone that calls on a connection it did not register on (see `invite` below).
 # REGISTER is the thing siphon-sip cannot do from config, because it has no native registrar, so this
 # script handles it. A REGISTER an S-CSCF sends on ISC (a third-party REGISTER, TS 24.229 5.4.1.7,
 # telling which of an IMS line's devices registered to the IMS) is handed to siphon-pbx instead, which
 # trusts it by the S-CSCF's address as it trusts a call the S-CSCF hands over. It authenticates each REGISTER against the database credential backend
 # (`auth.backend: database`, the `sip_credentials` view siphon-pbx fills with each extension's HA1
 # digests) using the address-of-record's own SIP domain as the digest realm — so every organisation's
-# phones authenticate under their own domain against the one shared view — and stores the binding. It
-# registers no `@b2bua.on_invite`, so every INVITE is left to `control.inbound`.
+# phones authenticate under their own domain against the one shared view — and stores the binding.
 #
 # SUBSCRIBE is here for the same reason: a subscription is a SIP dialog siphon-sip holds
 # (`proxy.subscribe_state`), while what a subscriber is allowed to watch and what the NOTIFY says are
@@ -43,7 +43,7 @@ import json
 import os
 from hmac import compare_digest
 
-from siphon import auth, log, proxy, registrar
+from siphon import auth, b2bua, log, proxy, registrar
 
 # The http extension is only present on a siphon binary built with it (siphon-bin is). Absent it, nothing
 # here can reach siphon-pbx, and REGISTER handling is unaffected.
@@ -785,3 +785,98 @@ else:
     # learn who may watch whom, or to be told anything changed — so a subscription of either package
     # could only be accepted and then left silent.
     log.info("subscriptions are not served (no http extension or no registration token)")
+
+
+# --- INVITE ----------------------------------------------------------------------------------------------
+#
+# siphon-pbx names the caller of an INVITE by the connection it arrived on, the one a phone registered
+# from. A phone that calls on another connection (a second node of the same SIP domain, a new TCP or TLS
+# connection) is nobody, and its call is dropped. Here such an INVITE is asked for the extension's own
+# digest, under its organisation's domain, against the same `sip_credentials` view a REGISTER is checked
+# against, and the call is handed over carrying who answered it. siphon-pbx takes that extension as the
+# caller only when it exists in that domain's organisation, may register, and is the user the From names.
+#
+# A registered `@b2bua.on_invite` turns `control.inbound` off, so this handler hands every INVITE over
+# itself, exactly as `control.inbound` would: siphon-pbx renders it with this one app in deferred mode
+# and nothing else, which is a handover with no other argument. Whatever goes wrong while deciding hands
+# the INVITE over unchallenged, which is what it was before; returning without an action would drop it.
+# Repeated wrong digests are siphon-sip's to punish: `security.failed_auth_ban` scores an INVITE's digest
+# the same as a REGISTER's.
+
+# siphon_pbx_core::config::DEFAULT_CONTROL_APP, the only app siphon-pbx renders into `control.inbound`.
+CONTROL_APP = "pbx"
+INVITE_CALLER_PATH = "/internal/invite-caller"
+
+
+def _invite_source(call):
+    """`(ip, port, transport)` of the connection an INVITE came on, or None when siphon-sip has no flow."""
+    flow = call.flow
+    if flow is None:
+        return None
+    _address, separator, port = flow.remote_addr.rpartition(":")
+    if not separator or not port.isdigit():
+        return None
+    return call.source_ip, int(port), flow.transport.lower()
+
+
+def _binding(source):
+    """A source in the form the registrar records a binding's `received` in, and siphon-pbx compares."""
+    ip, port, transport = source
+    return f"sip:{ip}:{port};transport={transport}"
+
+
+def _on_its_registration(sender, source):
+    # The common case, answered from the registrar alone: the phone calls on the connection it registered.
+    binding = _binding(source)
+    contacts = registrar.lookup(f"sip:{sender.user}@{sender.host}")
+    return any(contact.received == binding for contact in contacts)
+
+
+async def _admit(call):
+    sender = call.from_uri
+    source = _invite_source(call)
+    if sender is None or source is None or not sender.user or not sender.host:
+        call.handover(CONTROL_APP)
+        return
+    if _on_its_registration(sender, source):
+        call.handover(CONTROL_APP)
+        return
+    ip, port, transport = source
+    status, answer = await _ask(
+        INVITE_CALLER_PATH,
+        {"source_ip": ip, "source_port": port, "transport": transport, "from_host": sender.host},
+        "whether to challenge an INVITE",
+    )
+    if status != 200:
+        if status != 0:
+            log.warn(f"siphon-pbx answered {status} on whether to challenge an INVITE from {ip}")
+        call.handover(CONTROL_APP)
+        return
+    realm = answer.get("challenge") if isinstance(answer, dict) else None
+    if not isinstance(realm, str) or not realm:
+        call.handover(CONTROL_APP)
+        return
+    # Armed or refused here: siphon-sip sends the 407 (or the refusal), and the caller's next INVITE
+    # comes back through this handler with its credentials.
+    if not await auth.require_proxy_digest(call, realm=realm):
+        return
+    call.handover(CONTROL_APP, vars={"auth_user": call.auth_user or "", "auth_realm": realm})
+
+
+async def invite(call):
+    try:
+        await _admit(call)
+    except Exception as error:  # noqa: BLE001 — a failure to decide is today's handover, never a drop
+        log.error(
+            f"deciding whether to challenge an INVITE from {call.source_ip} failed ({error}); "
+            "handing it over unchallenged"
+        )
+        call.handover(CONTROL_APP)
+
+
+if SIPHON_PBX_REACHABLE:
+    b2bua.on_invite(invite)
+else:
+    # Without siphon-pbx there is nobody to ask which domain is an organisation's, so no handler is
+    # registered and `control.inbound` hands every INVITE over as it always has.
+    log.info("INVITEs on no registration's connection are not challenged (siphon-pbx cannot be asked)")

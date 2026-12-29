@@ -116,6 +116,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A registered phone calling on a connection it did not register on is no longer dropped.** That happened on every
+  call that reached the other node of a SIP domain served by two, and on any phone that opened a new connection to
+  call. Such an INVITE, when its From names an organisation's SIP domain, is now challenged with a 407 under that
+  domain, and the call is the extension that answers with its own digest (main or device credential), provided that is
+  the extension the From names. A wrong digest is challenged again and counts towards siphon-sip's ban of the source.
+  An INVITE naming none of our domains from a source nobody configured is still dropped in silence.
+
 - **A voice bot reading its destinations no longer counts an extension on do-not-disturb as available.** It read
   each extension by its registration alone, so a phone on do-not-disturb showed as `available`, and counted in a ring
   group and among a queue's free agents, while no flow or queue would ring it. The destinations are now read from the

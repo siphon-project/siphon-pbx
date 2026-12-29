@@ -582,8 +582,8 @@ pub struct Telephony {
     pub local_domains: Vec<String>,
     /// Where siphon-sip listens for SIP, over UDP and TCP.
     pub sip_listen: String,
-    /// The minimal REGISTER script siphon-sip runs. It handles REGISTER only; INVITEs fall through to
-    /// the control plane.
+    /// The minimal REGISTER script siphon-sip runs. It handles REGISTER and SUBSCRIBE, and hands every INVITE
+    /// to the control plane, challenging one first when it came on a connection no phone registered on.
     pub script_path: String,
     /// The libpq URL siphon-sip's credential backend reads the `sip_credentials` view through, as a
     /// login role that is a member of `siphon_sip_auth` and can read nothing else.

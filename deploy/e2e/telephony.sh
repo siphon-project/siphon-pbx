@@ -918,7 +918,8 @@ place_dropped_call() {
 # id is printed; the caller deletes it when its step is done.
 #
 # An extension is rung directly only by the organisation's own registered phones and by a trunk of that same
-# organisation: siphon-pbx never challenges an INVITE, so a source nobody configured is a stranger however the
+# organisation: siphon-pbx challenges only an INVITE whose From names one of its organisations, so a source nobody
+# configured that writes anything else is a stranger however the
 # Request-URI is written. A step that stands in for a carrier delivering a call to an extension therefore needs the
 # carrier to exist, and one that runs before the loopback carrier trunk is created makes its own.
 direct_dial_carrier() {
@@ -951,6 +952,14 @@ wait_for_binding_from() {
     sleep 0.5
   done
   fail "extension $1's binding from port $2 never reached siphon-pbx with a source"
+}
+
+# admin_probe <method> <path> [bearer token]: the status siphon-sip's admin API answers with. Defined here, with
+# the other helpers, because steps in different shards use it.
+admin_probe() {
+  docker run --rm $(sipp_network) \
+    --volume "$here/admin_probe.py:/admin_probe.py:ro" "$python_image" \
+    python3 /admin_probe.py "http://$stack_address:9093" "$1" "$2" "${3:-}"
 }
 
 # metric <sample>: one Prometheus sample's value from siphon-pbx's own metrics listener. Nothing
@@ -5840,12 +5849,6 @@ fi
 # protect_reads, proven on the wire rather than read off the file: an unauthenticated GET of a read route
 # is refused. siphon-pbx's own
 # image carries no HTTP client, so the python image the rest of this script already uses does the asking.
-# admin_probe <method> <path> [bearer token]: the status siphon-sip's admin API answers with.
-admin_probe() {
-  docker run --rm $(sipp_network) \
-    --volume "$here/admin_probe.py:/admin_probe.py:ro" "$python_image" \
-    python3 /admin_probe.py "http://$stack_address:9093" "$1" "$2" "${3:-}"
-}
 unauthenticated="$(admin_probe GET /admin/registrations)"
 [ "$unauthenticated" = 401 ] ||
   fail "siphon-sip's admin API answered $unauthenticated to an unauthenticated read; protect_reads is not in effect"
@@ -6495,7 +6498,8 @@ printf '   (full: the call in got 503 and the carrier saw nothing; with room: 48
 
 fi
 if step 2 "an extension is rung only by its organisation's phones and carriers: a stranger addressing its domain rings nothing, the carrier's identical call rings"; then
-# siphon-pbx never challenges an INVITE, so the only thing that says who is calling is the source, and the
+# siphon-pbx challenges only an INVITE whose From names one of its organisations (the step after this one), so for
+# any other the only thing that says who is calling is the source, and the
 # Request-URI host and the From are the sender's to write. An INVITE to sip:<extension>@office.test from a source
 # that is neither a registered phone of the organisation nor a trunk of it rings nothing, and is owed nothing: the
 # same drop an enumeration sweep gets. The same INVITE from the loopback carrier (a trunk of this organisation,
@@ -6640,6 +6644,98 @@ carrier_received="$(cat "$work"/stranger-carrier/carrier_uas_*_messages.log 2>/d
 [ "$(grep -cE '^INVITE sip:\+15550188@' <<<"$carrier_received")" = 1 ] ||
   fail "the carrier did not receive exactly the registered phone's call to +15550188: $carrier_received"
 printf '   (a stranger rang nothing; the carrier rang the phone; two unregistered calls out reached no trunk, the phone'"'"'s did)\n'
+
+fi
+if step 2 "a phone calling on a connection it did not register on answers its own digest and is its extension; a wrong, revoked or repeated digest is refused and bans the source"; then
+# siphon-pbx names a caller by the connection it registered on. A phone that calls on another one (a second node
+# of the SIP domain, a new connection) is asked for its digest under its organisation's domain instead, and the
+# call is that extension's once it answers. Each refusal has the same call succeeding beside it:
+#   - extension A registers from 5240 and calls B from the stranger address (5242): 407, then B's phone answers,
+#     and the record names A as the caller;
+#   - the same with a device credential of A, which after its revoke is challenged again and never answered;
+#   - ten wrong digests from that source ban it (the unban answering 200 is the proof), and once unbanned the
+#     right digest is answered again, which is also what leaves the source usable for the steps after this one.
+# A stranger whose From names none of our domains is still dropped in silence: the step above.
+digest_number() {
+  api_call GET /extensions |
+    jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end'
+}
+digest_caller="$(digest_number)"
+[ -n "$digest_caller" ] || fail "no numeric extension to derive a free one from"
+api_call POST /extensions "$(jq -cn --arg number "$digest_caller" \
+  '{number: $number, name: "Digest caller", voicemail: false}')" >/dev/null
+digest_callee="$(digest_number)"
+api_call POST /extensions "$(jq -cn --arg number "$digest_callee" \
+  '{number: $number, name: "Digest callee", voicemail: false}')" >/dev/null
+digest_password="$(api_call POST "/extensions/$digest_caller/credential" | jq -r .password)"
+callee_password="$(api_call POST "/extensions/$digest_callee/credential" | jq -r .password)"
+[ -n "$digest_password" ] && [ "$digest_password" != null ] && [ -n "$callee_password" ] && [ "$callee_password" != null ] ||
+  fail "no credentials were issued for extensions $digest_caller and $digest_callee"
+register_phone office.test "$digest_caller" "$digest_password" 10s 5240 || fail "extension $digest_caller did not register"
+register_phone office.test "$digest_callee" "$callee_password" 10s 5241 || fail "extension $digest_callee did not register"
+wait_for_binding_from "$digest_caller" 5240
+wait_for_binding_from "$digest_callee" 5241
+cp "$here/invite_digest_answered_uac.xml" "$work/scenarios/invite_digest_answered_uac.xml"
+cp "$here/invite_digest_refused_uac.xml" "$work/scenarios/invite_digest_refused_uac.xml"
+cp "$here/phone_answers_uas.xml" "$work/scenarios/phone_answers_uas.xml"
+
+# digest_call <scenario> <username> <password> <call id> [calls]: A, from the stranger address, calls B with that
+# digest. The exit status is the scenario's verdict.
+digest_call() {
+  docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/$1" -i "$stranger_address" -p 5242 -mi "$stranger_address" -mp 6460 \
+    -s "$digest_callee" -key caller_extension "$digest_caller" -au "$2" -ap "$3" -cid_str "$4" \
+    -m "${5:-1}" -timeout 30s -timeout_error "$stack_address:5060" >"$work/sipp-digest-${4%%@*}.log" 2>&1
+}
+# digest_answered <username> <password> <call id> <what>: B's phone answers, and the record names A as the caller.
+digest_answered() {
+  local phone record
+  phone="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" -sf /scenarios/phone_answers_uas.xml \
+    -i "$stack_address" -p 5241 -mi "$stack_address" -mp 6450 -m 1 -timeout 60s)"
+  if ! digest_call invite_digest_answered_uac.xml "$1" "$2" "$3"; then
+    tail -n 40 "$work/sipp-digest-${3%%@*}.log" >&2
+    docker rm --force "$phone" >/dev/null 2>&1 || true
+    fail "$4: extension $digest_caller's call on another connection was not answered after its digest"
+  fi
+  phone_passed "$phone" "extension $digest_callee, rung by extension $digest_caller after its digest ($4)"
+  record="$(call_record "$3")"
+  jq -e --arg number "$digest_caller" '.caller_extension == $number' <<<"$record" >/dev/null ||
+    fail "$4: the call is not recorded as extension $digest_caller's: $record"
+}
+# digest_refused <username> <password> <call id> <what>: challenged, challenged again, nothing else.
+digest_refused() {
+  if ! digest_call invite_digest_refused_uac.xml "$1" "$2" "$3"; then
+    tail -n 40 "$work/sipp-digest-${3%%@*}.log" >&2
+    fail "$4: the digest was not refused with a second 407"
+  fi
+}
+
+digest_answered "$digest_caller" "$digest_password" "e2e-digest-main-$run@example.invalid" "its main credential"
+printf '   (a call on another connection was challenged, answered with the digest, rang the callee and is the caller'"'"'s)\n'
+
+issued="$(api_call POST "/extensions/$digest_caller/credentials" '{"label": "Second desk"}')"
+device_id="$(jq -r .id <<<"$issued")" device_username="$(jq -r .username <<<"$issued")"
+device_password="$(jq -r .password <<<"$issued")"
+[[ "$device_username" == "$digest_caller"-* ]] || fail "the device credential of extension $digest_caller was $issued"
+digest_answered "$device_username" "$device_password" "e2e-digest-device-$run@example.invalid" "a device credential"
+api_call DELETE "/extensions/$digest_caller/credentials/$device_id" >/dev/null ||
+  fail "the device credential of extension $digest_caller could not be revoked"
+digest_refused "$device_username" "$device_password" "e2e-digest-revoked-$run@example.invalid" "a revoked device credential"
+printf '   (a device credential answers the challenge, and once revoked it is refused)\n'
+
+admin_token="$(compose run --rm --no-deps -T --entrypoint sh init-telephony -c 'cat /secrets/admin_token' | tr -d '\r\n ')"
+[ -n "$admin_token" ] || fail "init-secrets created no admin token"
+# Ten wrong answers, each worth one over UDP, reach the ban threshold. The calls that come after the ban get
+# nothing back, so the burst's own exit status says nothing; the unban below is what is asserted.
+digest_call invite_digest_refused_uac.xml "$digest_caller" "not-the-password" \
+  "e2e-digest-wrong-$run-%u@example.invalid" 10 || true
+unbanned="$(admin_probe DELETE "/admin/bans/$stranger_address" "$admin_token")"
+[ "$unbanned" = 200 ] ||
+  fail "ten wrong digests from $stranger_address did not ban it: lifting the ban answered $unbanned"
+digest_answered "$digest_caller" "$digest_password" "e2e-digest-unbanned-$run@example.invalid" "after the ban was lifted"
+printf '   (ten wrong digests banned the source; lifted, the right digest is answered again)\n'
 
 fi
 if step 2 "a trunk set to carry extensions takes an unclaimed short number out, and no other trunk is offered one"; then

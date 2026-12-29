@@ -117,13 +117,19 @@ class Script:
 
     def __init__(self, token=TOKEN):
         self.registered = {}
+        # The `@b2bua.on_invite` handlers the script registered.
+        self.invite_handlers = []
         # Every `on_change` handler the script registers, by namespace.
         self.on_change = []
         self.routes = {}
         self.exchange = Exchange()
         module = ModuleType("siphon")
         module.log = Mock()
-        module.auth = SimpleNamespace(require_digest=AsyncMock(return_value=True))
+        module.auth = SimpleNamespace(
+            require_digest=AsyncMock(return_value=True),
+            require_proxy_digest=AsyncMock(return_value=True),
+        )
+        module.b2bua = SimpleNamespace(on_invite=self._on_invite)
         module.proxy = SimpleNamespace(
             on_request=self._on_request,
             subscribe_state=SimpleNamespace(
@@ -134,7 +140,9 @@ class Script:
         # returns False when the registrar refused the binding and answered the REGISTER itself, so the
         # stand-in is a plain Mock over a bool rather than an AsyncMock.
         module.registrar = SimpleNamespace(
-            on_change=self._on_change("registrar"), save=Mock(return_value=True)
+            on_change=self._on_change("registrar"),
+            save=Mock(return_value=True),
+            lookup=Mock(return_value=[]),
         )
         module.registration = SimpleNamespace(on_change=self._on_change("registration"))
         module.http = SimpleNamespace(
@@ -164,6 +172,10 @@ class Script:
             return handler
 
         return register
+
+    def _on_invite(self, handler):
+        self.invite_handlers.append(handler)
+        return handler
 
     def _on_request(self, method):
         def register(handler):
@@ -914,9 +926,6 @@ class Pushes(unittest.IsolatedAsyncioTestCase):
         self.handle.notify.assert_awaited_once()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class DialogSubscriptions(unittest.IsolatedAsyncioTestCase):
     """The busy lamp's half of the SUBSCRIBE handler.
@@ -1045,3 +1054,133 @@ class DialogSubscriptions(unittest.IsolatedAsyncioTestCase):
         message = await self.subscribe(extension="201", subscriber="202")
         message.reply.assert_called_once_with(503, "Service Unavailable")
         self.accept.assert_not_called()
+
+
+def invite_call(user="201", host="office.test", remote="198.51.100.7:51234", transport="TLS", flow=True):
+    """A stand-in for siphon-sip's Call as `@b2bua.on_invite` receives it."""
+    return SimpleNamespace(
+        from_uri=SimpleNamespace(user=user, host=host),
+        source_ip=remote.rpartition(":")[0].strip("[]"),
+        flow=SimpleNamespace(remote_addr=remote, transport=transport) if flow else None,
+        auth_user=None,
+        handover=Mock(),
+    )
+
+
+class InviteCallers(unittest.IsolatedAsyncioTestCase):
+    """An INVITE on no registration's connection: handed over, or challenged first when siphon-pbx says so.
+
+    Every path ends in exactly one handover, except an armed challenge, which is siphon-sip's 407 to send:
+    a registered `@b2bua.on_invite` that sets no action drops the call silently.
+    """
+
+    def setUp(self):
+        self.script = Script()
+        self.siphon = self.script.siphon
+        self.exchange = self.script.exchange
+        self.path = self.script.module.INVITE_CALLER_PATH
+        self.invite = self.script.module.invite
+
+    def test_the_handler_is_registered_and_hands_over_to_the_app_siphon_pbx_renders(self):
+        self.assertEqual(self.script.invite_handlers, [self.invite])
+        config = (REPOSITORY / "crates" / "siphon-pbx-core" / "src" / "config.rs").read_text()
+        self.assertIn(
+            f'pub const DEFAULT_CONTROL_APP: &str = "{self.script.module.CONTROL_APP}";', config
+        )
+
+    def test_no_handler_is_registered_when_siphon_pbx_cannot_be_asked(self):
+        # The control: `control.inbound` keeps every INVITE, as before the script had a handler.
+        self.assertEqual(Script(token=None).invite_handlers, [])
+
+    async def test_a_phone_on_the_connection_it_registered_is_handed_over_without_asking(self):
+        self.siphon.registrar.lookup.return_value = [
+            SimpleNamespace(received="sip:203.0.113.9:5060;transport=udp"),
+            SimpleNamespace(received="sip:198.51.100.7:51234;transport=tls"),
+        ]
+        call = invite_call()
+        await self.invite(call)
+        self.siphon.registrar.lookup.assert_called_once_with("sip:201@office.test")
+        call.handover.assert_called_once_with("pbx")
+        self.assertEqual(self.exchange.sent, [])
+        self.siphon.auth.require_proxy_digest.assert_not_awaited()
+
+    async def test_another_connection_is_asked_about_in_the_registrars_binding_form(self):
+        self.siphon.registrar.lookup.return_value = [
+            SimpleNamespace(received="sip:198.51.100.7:40000;transport=tls")
+        ]
+        self.exchange.answers[self.path] = Answer(200, {"pass": True})
+        call = invite_call()
+        await self.invite(call)
+        self.assertEqual(
+            self.exchange.payload(self.path),
+            {
+                "source_ip": "198.51.100.7",
+                "source_port": 51234,
+                "transport": "tls",
+                "from_host": "office.test",
+            },
+        )
+        self.assertEqual(self.exchange.sent[0][2]["Authorization"], f"Bearer {TOKEN}")
+        call.handover.assert_called_once_with("pbx")
+        self.siphon.auth.require_proxy_digest.assert_not_awaited()
+
+    async def test_an_ipv6_source_is_sent_without_its_brackets_as_the_call_path_writes_it(self):
+        self.exchange.answers[self.path] = Answer(200, {"pass": True})
+        await self.invite(invite_call(remote="[2001:db8::7]:5061"))
+        payload = self.exchange.payload(self.path)
+        self.assertEqual((payload["source_ip"], payload["source_port"]), ("2001:db8::7", 5061))
+
+    async def test_a_challenge_that_is_not_answered_yet_leaves_the_407_to_siphon_sip(self):
+        self.exchange.answers[self.path] = Answer(200, {"challenge": "office.test"})
+        self.siphon.auth.require_proxy_digest.return_value = False
+        call = invite_call()
+        await self.invite(call)
+        self.siphon.auth.require_proxy_digest.assert_awaited_once_with(call, realm="office.test")
+        call.handover.assert_not_called()
+
+    async def test_an_answered_challenge_hands_the_call_over_with_who_answered_it(self):
+        self.exchange.answers[self.path] = Answer(200, {"challenge": "office.test"})
+
+        async def answered(call, realm):
+            call.auth_user = "201"
+            return True
+
+        self.siphon.auth.require_proxy_digest.side_effect = answered
+        call = invite_call()
+        await self.invite(call)
+        call.handover.assert_called_once_with(
+            "pbx", vars={"auth_user": "201", "auth_realm": "office.test"}
+        )
+
+    async def test_whatever_cannot_be_decided_is_handed_over_unchallenged(self):
+        cases = {
+            "unreachable": ConnectionError("refused"),
+            "refused": Answer(500),
+            "unreadable": Answer(200, ["not", "an", "answer"]),
+            "empty realm": Answer(200, {"challenge": ""}),
+        }
+        for name, answer in cases.items():
+            with self.subTest(name):
+                self.siphon.auth.require_proxy_digest.reset_mock()
+                self.exchange.answers[self.path] = answer
+                call = invite_call()
+                await self.invite(call)
+                call.handover.assert_called_once_with("pbx")
+                self.siphon.auth.require_proxy_digest.assert_not_awaited()
+
+    async def test_an_invite_siphon_sip_has_no_flow_or_sender_for_is_handed_over_unasked(self):
+        for call in (invite_call(flow=False), invite_call(user=None), invite_call(host="")):
+            await self.invite(call)
+            call.handover.assert_called_once_with("pbx")
+        self.assertEqual(self.exchange.sent, [])
+
+    async def test_a_failure_while_deciding_is_logged_and_the_call_still_handed_over(self):
+        self.siphon.registrar.lookup.side_effect = RuntimeError("registrar unavailable")
+        call = invite_call()
+        await self.invite(call)
+        call.handover.assert_called_once_with("pbx")
+        self.siphon.log.error.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

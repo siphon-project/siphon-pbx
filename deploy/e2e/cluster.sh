@@ -232,7 +232,8 @@ for scenario in register_uac.xml invite_out_nat_uac.xml phone_answers_uas.xml \
   invite_final_uac.xml stub_bot.py invite_voice_bot_uac.xml invite_contact_answered_uac.xml \
   stub_translator.py stub_transcriber.py invite_queue_waits_uac.xml invite_queue_waits_long_uac.xml queue_agent_counter.py \
   invite_transferred_uac.xml invite_transferred_challenged_uac.xml invite_transferred_unchallenged_uac.xml carrier_strict_media_uas.xml \
-  invite_transferred_refused_uac.xml carrier_consult_hung_up_uas.xml phone_transfers_uas.xml; do
+  invite_transferred_refused_uac.xml carrier_consult_hung_up_uas.xml phone_transfers_uas.xml \
+  invite_digest_answered_uac.xml; do
   cp "$here/$scenario" "$work/scenarios/$scenario"
 done
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
@@ -1483,6 +1484,32 @@ second_pbx_log() { second logs --no-color siphon-pbx | sed "s/$(printf '\033')\[
   fail "the hop from outside the cluster network was not refused for its source"
 [ "$(second_pbx_log | grep -c "signature does not verify")" -ge 1 ] ||
   fail "the hop with a bad MAC was not refused for its signature"
+
+step "B3b: 201, registered on the first node, calls 202 through the second on a connection of its own: 407, its digest, and 202 rings"
+# The case a SIP domain served by two nodes meets on every other call: the phone's INVITE reaches the node it did
+# not register on, from a connection that node holds no binding for. From the outside address, so it cannot pass
+# for a node. The second node asks for 201's digest under the organisation's domain and, answered, rings 202 as a
+# call of 201's. The control is B3 above: the same source with a From naming no domain of ours is still dropped.
+phone="$(sipp_detached -sf /scenarios/phone_answers_uas.xml \
+  -i "$second_address" -p 5081 -mi "$second_address" -mp 6081 -m 1 -timeout 120s)"
+call_id="cluster-b3b-$(date +%s%N)@example.invalid"
+sipp -sf /scenarios/invite_digest_answered_uac.xml -i "$outside_address" -p 5088 -mi "$outside_address" -mp 6088 \
+  -s 202 -key caller_extension 201 -au 201 -ap "$password_201" -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$second_address:5060" >"$work/sipp-b3b.log" 2>&1 || {
+  tail -n 40 "$work/sipp-b3b.log" >&2
+  docker logs "$phone" 2>&1 | tail -n 40 >&2
+  docker rm --force "$phone" >/dev/null 2>&1 || true
+  fail "201 calling through the second node on a connection of its own was not answered after its digest"
+}
+phone_passed "$phone" "202 is rung by the second node for 201's call on another connection"
+b3b_record=""
+for _ in $(seq 20); do
+  b3b_record="$(api_call GET "/calls?call_id=$(uri_encoded "$call_id")" | jq -c '.[0] // empty')"
+  [ -n "$b3b_record" ] && break
+  sleep 0.5
+done
+jq -e '.caller_extension == "201"' <<<"$b3b_record" >/dev/null ||
+  fail "the call through the second node is not recorded as 201's: $b3b_record"
 
 step "both nodes ring each other's phones, and refuse forged hops: passed"
 

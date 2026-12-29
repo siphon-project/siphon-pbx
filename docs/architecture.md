@@ -48,10 +48,21 @@ routing decision is made by siphon-pbx's flow engine.
 One exception exists, and it is temporary. siphon-sip 1.9.0 takes INVITEs from configuration
 (`control.inbound`) with no script, but it has no scriptless path for REGISTER. So the telephony stack
 mounts a minimal `deploy/siphon-sip/pbx_register.py` that challenges each REGISTER against the
-credential view and saves the binding; it registers no INVITE handler, so calls still reach siphon-pbx
-from configuration. The REGISTER handler is the part siphon-sip cannot replace yet: at 1.15.1 a REGISTER
-with no script handler is answered `405`. The script is deleted when siphon-sip answers REGISTER from
-configuration.
+credential view and saves the binding. The REGISTER handler is the part siphon-sip cannot replace yet:
+at 1.15.1 a REGISTER with no script handler is answered `405`.
+
+It also holds one INVITE handler, for a registered phone that calls on a connection it did not register
+on (the other node of a SIP domain served by two, or a new TCP or TLS connection). siphon-pbx names a
+caller by its binding's source, so such a call used to be a stranger's and was dropped. The handler hands
+every INVITE over to siphon-pbx exactly as `control.inbound` would, after one question for an INVITE
+whose source matches no binding of its From: `POST /internal/invite-caller` answers whether its From
+names an organisation's SIP domain from a source that is no trunk, trusted peer or cluster node. If so it
+is challenged 407 under that domain against the same credential view, and handed over with the
+extension that answered in the call's `vars` (`auth_user`, `auth_realm`). siphon-pbx takes that extension
+as the caller only when it exists in that domain's organisation, may register, and is the user the From
+names. Anything the handler cannot decide is handed over unchallenged, never dropped, and wrong digests
+are scored by siphon-sip's `failed_auth_ban` like a REGISTER's. The script is deleted when siphon-sip
+answers REGISTER, and challenges such an INVITE, from configuration.
 
 **Registration state comes over the control plane, not from the script.** The control app subscribes
 to `registration` (the bindings siphon-sip's registrar holds, each with the `received` source it
