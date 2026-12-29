@@ -34,7 +34,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 REPOSITORY = Path(__file__).parents[2]
-SCRIPT = REPOSITORY / "deploy" / "siphon-sip" / "pbx_register.py"
+SCRIPT = REPOSITORY / "deploy" / "siphon-sip" / "scripts" / "pbx_register.py"
 SUMMARY_TYPE = "application/simple-message-summary"
 DIALOG_TYPE = "application/dialog-info+xml"
 TOKEN = "d0d0caca"

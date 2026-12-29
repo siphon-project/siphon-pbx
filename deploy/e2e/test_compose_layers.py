@@ -222,6 +222,33 @@ class Layers(unittest.TestCase):
                     elif name != "voice-runtime":
                         self.assertEqual(service.get("image"), pulled["services"][name].get("image"))
 
+    def test_siphon_sip_mounts_the_script_directory_so_a_deploy_reaches_it_running(self):
+        # A single-file bind mount keeps the inode it mounted: a deploy that extracts a new copy of the script
+        # would leave a running siphon-sip on the old one until a restart. The directory has only the script.
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            services = self.load(label, files)["services"]
+            if "siphon-sip" not in services:
+                continue
+            with self.subTest(layers=label):
+                scripts = [
+                    volume
+                    for volume in services["siphon-sip"]["volumes"]
+                    if volume.get("target", "").startswith("/etc/siphon/scripts")
+                ]
+                self.assertEqual(len(scripts), 1, scripts)
+                self.assertEqual(scripts[0]["target"], "/etc/siphon/scripts")
+                self.assertTrue(Path(scripts[0]["source"]).is_dir(), scripts[0])
+                self.assertTrue(scripts[0].get("read_only"))
+        self.assertEqual(
+            # The bytecode cache the script's own unit tests leave beside it is not part of the release.
+            sorted(
+                path.name
+                for path in (DEPLOY / "siphon-sip" / "scripts").iterdir()
+                if path.name != "__pycache__"
+            ),
+            ["pbx_register.py"],
+        )
+
     def test_the_host_namespace_layer_loads_without_the_voice_layer(self):
         project = self.load("telephony+host", BASE + HOST)
         self.assertNotIn("voice-runtime", project["services"])

@@ -317,9 +317,11 @@ services:
       SIPHON_PBX_SIP_HTTP_LISTEN: ${SIPHON_PBX_SIP_HTTP_LISTEN:-${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8090}
     volumes:
       - siphon-sip-config:/etc/siphon/pbx:ro
-      # 1.9.0 takes calls with no script (control.inbound). Only REGISTER needs one: this handles it
-      # and pushes registration state back to siphon-pbx. See the file.
-      - ./siphon-sip/pbx_register.py:/etc/siphon/scripts/pbx_register.py:ro
+      # The REGISTER and SUBSCRIBE script, which also hands every INVITE over (see the file). The directory
+      # is mounted, not the file: a deploy extracts a new copy of the file, a new inode, and a single-file
+      # bind mount keeps showing the old one to a siphon-sip that is still running. Through the directory
+      # the new file appears in place, siphon-sip's watcher sees it and reloads the script without a restart.
+      - ./siphon-sip/scripts:/etc/siphon/scripts:ro
       # The http-extension config: its presence makes siphon-sip inject the `http` namespace the script
       # pushes registration state through, and it binds the loopback listener siphon-pbx pushes a changed
       # mailbox to (siphon.yaml points extensions.http here).

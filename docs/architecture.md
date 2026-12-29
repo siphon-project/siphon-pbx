@@ -47,7 +47,7 @@ routing decision is made by siphon-pbx's flow engine.
 
 One exception exists, and it is temporary. siphon-sip 1.9.0 takes INVITEs from configuration
 (`control.inbound`) with no script, but it has no scriptless path for REGISTER. So the telephony stack
-mounts a minimal `deploy/siphon-sip/pbx_register.py` that challenges each REGISTER against the
+mounts a minimal `deploy/siphon-sip/scripts/pbx_register.py` that challenges each REGISTER against the
 credential view and saves the binding. The REGISTER handler is the part siphon-sip cannot replace yet:
 at 1.15.1 a REGISTER with no script handler is answered `405`.
 

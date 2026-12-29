@@ -116,6 +116,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A deploy now reaches siphon-sip's script while siphon-sip keeps running.** The script was mounted as a single file,
+  and a deploy that writes a new copy of it left a running siphon-sip on the old one until its next restart, so a
+  changed script (the INVITE challenge of the entry below, for one) did nothing on an upgraded stack. The scripts
+  directory is mounted instead (`deploy/siphon-sip/scripts/`), and siphon-sip reloads the new copy in place. The first
+  `up` after this upgrade recreates siphon-sip once, because its mounts changed.
+
 - **A registered phone calling on a connection it did not register on is no longer dropped.** That happened on every
   call that reached the other node of a SIP domain served by two, and on any phone that opened a new connection to
   call. Such an INVITE, when its From names an organisation's SIP domain, is now challenged with a 407 under that

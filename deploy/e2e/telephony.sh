@@ -2515,6 +2515,37 @@ esac
 place_call +15550100 480 "e2e-480-after-rebrand-$run@example.invalid"
 
 fi
+# A deploy extracts the release's files over the old ones, and a script it changed has to reach the siphon-sip that
+# is running, which is left running when its configuration did not change. Extracted the way the deploy does, the
+# file is a new inode; the scripts directory is what is mounted, so the new file is what siphon-sip sees and its
+# watcher reloads it. A mount of the file itself would keep showing the old inode, reload nothing, and pass every
+# other step here, since every stack in this run starts with the script it is testing.
+if step 1 "a new copy of the script reaches the siphon-sip that is running, which reloads it without a restart"; then
+script="$here/../siphon-sip/scripts/pbx_register.py"
+started_before="$(sip_started)"
+reloads_before="$(logged siphon-sip 'script source changed; reloading')"
+failures_before="$(logged siphon-sip 'hot-reload failed')"
+inode_before="$(stat -c %i "$script")"
+tar -C "$here/.." -cf "$work/script.tar" siphon-sip/scripts/pbx_register.py
+tar -C "$here/.." -xf "$work/script.tar"
+[ "$(stat -c %i "$script")" != "$inode_before" ] ||
+  fail "extracting the script rewrote it in place, so this step would pass with the file itself mounted"
+reloads=""
+for _ in $(seq 40); do
+  reloads="$(logged siphon-sip 'script source changed; reloading')"
+  [ "$reloads" -gt "$reloads_before" ] && break
+  sleep 0.5
+done
+[ "$reloads" -gt "$reloads_before" ] ||
+  fail "siphon-sip did not see the new copy of its script (reloads logged: $reloads, before: $reloads_before)"
+sleep 2
+[ "$(logged siphon-sip 'hot-reload failed')" = "$failures_before" ] ||
+  fail "siphon-sip failed to reload the new copy of its script"
+[ "$(sip_started)" = "$started_before" ] || fail "siphon-sip was restarted to take the new script"
+# The reloaded script still hands a call over: this one goes through its INVITE handler to the flow.
+place_call +15550100 480 "e2e-480-after-script-reload-$run@example.invalid"
+
+fi
 # The brand one-shot is profiled out of `up`, so nothing else in this run starts it, and in the
 # host-namespace shape it is the one place a database client could be left on a network where `postgres`
 # resolves to nothing. So it is run here, in both shapes, against the brand the step above saved: naming
