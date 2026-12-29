@@ -2525,10 +2525,16 @@ script="$here/../siphon-sip/scripts/pbx_register.py"
 started_before="$(sip_started)"
 reloads_before="$(logged siphon-sip 'script source changed; reloading')"
 failures_before="$(logged siphon-sip 'hot-reload failed')"
+# The old file is kept alive by a second link beside the mounted directory while the new one is extracted: once
+# unlinked, its inode could be handed straight back to the new file, and two equal numbers would then say nothing.
+held="$here/../siphon-sip/.pbx_register.py.held-$run"
+ln "$script" "$held"
 inode_before="$(stat -c %i "$script")"
 tar -C "$here/.." -cf "$work/script.tar" siphon-sip/scripts/pbx_register.py
 tar -C "$here/.." -xf "$work/script.tar"
-[ "$(stat -c %i "$script")" != "$inode_before" ] ||
+inode_after="$(stat -c %i "$script")"
+rm -f "$held"
+[ "$inode_after" != "$inode_before" ] ||
   fail "extracting the script rewrote it in place, so this step would pass with the file itself mounted"
 reloads=""
 for _ in $(seq 40); do
