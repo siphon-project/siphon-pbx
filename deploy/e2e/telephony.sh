@@ -2587,6 +2587,7 @@ checked="$(brand_check "Another-Product/1.0")" || {
 fi
 if step 1 "the call log lists the calls flows took, newest first, and neither the refused nor the dropped one"; then
 expected="$(jq -cn --arg run "$run" '[
+  ["e2e-480-after-script-reload-\($run)@example.invalid", "Closed line"],
   ["e2e-480-after-rebrand-\($run)@example.invalid", "Closed line"],
   ["e2e-480-after-log-shipping-\($run)@example.invalid", "Closed line"],
   ["e2e-cdr-\($run)@example.invalid", "Welcome line"],
