@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.20] - 2026-12-31
+
 ### Added
 
 - **How full the database pool is, in the metrics and the log.** `siphon_pbx_database_pool_connections`,
