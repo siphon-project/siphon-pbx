@@ -780,3 +780,80 @@ async fn a_host_list_finds_the_writable_server_past_one_that_is_down() {
     drop(pool);
     finish(test, &[]).await;
 }
+
+/// Waits until `check` holds for the pool's status, or fails after two seconds.
+async fn until_status(pool: &Database, check: impl Fn(siphon_pbx_core::db::PoolStatus) -> bool) {
+    for _ in 0..200 {
+        if check(pool.pool_status()) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!(
+        "the pool never reached the status; it is {:?}",
+        pool.pool_status()
+    );
+}
+
+#[tokio::test]
+async fn a_borrow_that_waits_past_the_slow_mark_is_counted_and_the_status_names_who_waits() {
+    use siphon_pbx_core::db::{PoolStatus, SLOW_ACQUIRE};
+    let pool = Database::with_postgres_config(server(), 1, None).expect("pool");
+    let empty = PoolStatus {
+        size: 1,
+        in_use: 0,
+        idle: 0,
+        waiting: 0,
+        slow_acquires: 0,
+    };
+    assert_eq!(pool.pool_status(), empty);
+
+    // The positive control: a borrow with a free slot is in use and is not counted as slow.
+    let held = pool.get().await.expect("connection");
+    assert_eq!(pool.pool_status(), PoolStatus { in_use: 1, ..empty });
+
+    // A second borrow waits for the only connection, is seen waiting, and is counted once it is let through
+    // after more than the slow mark.
+    let second = pool.clone();
+    let waiter = tokio::spawn(async move { second.get().await.map(|_| ()) });
+    until_status(&pool, |status| status.waiting == 1).await;
+    assert_eq!(
+        pool.pool_status(),
+        PoolStatus {
+            in_use: 1,
+            waiting: 1,
+            ..empty
+        }
+    );
+    tokio::time::sleep(SLOW_ACQUIRE + std::time::Duration::from_millis(100)).await;
+    drop(held);
+    waiter
+        .await
+        .expect("joined")
+        .expect("the waiter got the connection");
+    assert_eq!(
+        pool.pool_status(),
+        PoolStatus {
+            idle: 1,
+            slow_acquires: 1,
+            ..empty
+        }
+    );
+
+    // A caller that gives up while waiting is no longer counted as waiting.
+    let held = pool.get().await.expect("connection");
+    let gave_up = tokio::time::timeout(std::time::Duration::from_millis(50), pool.get()).await;
+    assert!(
+        gave_up.is_err(),
+        "the pool's only connection is held, so the borrow waits"
+    );
+    assert_eq!(
+        pool.pool_status(),
+        PoolStatus {
+            in_use: 1,
+            slow_acquires: 1,
+            ..empty
+        }
+    );
+    drop(held);
+}

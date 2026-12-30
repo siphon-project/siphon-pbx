@@ -42,9 +42,9 @@ pub mod tls;
 
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -264,6 +264,51 @@ struct Inner {
     permits: Arc<Semaphore>,
     /// Raised by every retry: a client made before it is not pooled again.
     generation: AtomicU64,
+    /// How many connections the pool holds at most.
+    size: usize,
+    /// Callers of [`Database::get`] waiting for a connection right now.
+    waiting: AtomicUsize,
+    /// Every [`Database::get`] that took longer than [`SLOW_ACQUIRE`].
+    slow_acquires: AtomicU64,
+}
+
+/// How long getting a connection may take before it is logged as slow.
+///
+/// Every call's flow is looked up through this pool, and siphon-sip gives up on a call the controller has not
+/// acted on within its handover deadline (a few seconds). A wait this long is already a large part of it, so it
+/// is worth a line in the log naming how full the pool was, which is what tells a pool held by something from
+/// a database that is slow to answer.
+pub const SLOW_ACQUIRE: Duration = Duration::from_millis(500);
+
+/// How full the pool is at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PoolStatus {
+    /// How many connections the pool holds at most.
+    pub size: usize,
+    /// Connections borrowed now.
+    pub in_use: usize,
+    /// Connections open and waiting to be borrowed.
+    pub idle: usize,
+    /// Callers waiting for a connection.
+    pub waiting: usize,
+    /// Every borrow so far that took longer than [`SLOW_ACQUIRE`].
+    pub slow_acquires: u64,
+}
+
+/// Counts a caller as waiting for as long as it is, including when its future is dropped mid-wait.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn start(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Inner {
@@ -376,6 +421,9 @@ impl Database {
                 idle: Mutex::new(Vec::new()),
                 permits: Arc::new(Semaphore::new(pool_size)),
                 generation: AtomicU64::new(0),
+                size: pool_size,
+                waiting: AtomicUsize::new(0),
+                slow_acquires: AtomicU64::new(0),
             }),
         }
     }
@@ -385,19 +433,64 @@ impl Database {
         self.inner.connector.is_tls()
     }
 
+    /// How full the pool is now. Reads no database, so it answers while every connection is held.
+    pub fn pool_status(&self) -> PoolStatus {
+        let idle = self
+            .inner
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        PoolStatus {
+            size: self.inner.size,
+            in_use: self
+                .inner
+                .size
+                .saturating_sub(self.inner.permits.available_permits()),
+            idle,
+            waiting: self.inner.waiting.load(Ordering::SeqCst),
+            slow_acquires: self.inner.slow_acquires.load(Ordering::SeqCst),
+        }
+    }
+
     /// Borrow a connection, waiting while all of them are in use.
+    ///
+    /// One that took longer than [`SLOW_ACQUIRE`] is logged with how long it waited for a free slot, how long
+    /// opening a new connection took, and how full the pool was once it had one.
     pub async fn get(&self) -> Result<Connection> {
-        let permit = Arc::clone(&self.inner.permits)
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::Invalid("the database pool is closed".to_owned()))?;
-        let (client, generation) = match self.take_idle() {
-            Some(pooled) => (pooled.client, pooled.generation),
+        let started = Instant::now();
+        let permit = {
+            let _waiting = Waiting::start(&self.inner.waiting);
+            Arc::clone(&self.inner.permits)
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::Invalid("the database pool is closed".to_owned()))?
+        };
+        let waited = started.elapsed();
+        let (client, generation, connected) = match self.take_idle() {
+            Some(pooled) => (pooled.client, pooled.generation, None),
             None => {
                 let generation = self.inner.generation();
-                (self.inner.connect().await?, generation)
+                let connecting = Instant::now();
+                let client = self.inner.connect().await?;
+                (client, generation, Some(connecting.elapsed()))
             }
         };
+        let took = started.elapsed();
+        if took > SLOW_ACQUIRE {
+            self.inner.slow_acquires.fetch_add(1, Ordering::SeqCst);
+            let status = self.pool_status();
+            tracing::warn!(
+                took_ms = took.as_millis() as u64,
+                waited_for_slot_ms = waited.as_millis() as u64,
+                connect_ms = connected.map(|connect| connect.as_millis() as u64),
+                pool_size = status.size,
+                in_use = status.in_use,
+                idle = status.idle,
+                waiting = status.waiting,
+                "getting a database connection was slow"
+            );
+        }
         Ok(Connection {
             client: Some(client),
             generation,

@@ -8,6 +8,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **How full the database pool is, in the metrics and the log.** `siphon_pbx_database_pool_connections`,
+  `_in_use`, `_idle` and `_waiting` gauges and a `siphon_pbx_database_slow_acquires_total` counter, read from the
+  pool itself so a scrape answers while every connection is held. Getting a connection that takes longer than half
+  a second logs a warning with how long it waited for a free slot, how long a new connection took to open, and how
+  full the pool was. Every call's flow is looked up through this pool, and siphon-sip answers a call the PBX has
+  not acted on within its handover deadline with 503, so a stall here is what to look for first.
 - **An extension can be bound to a Teams user on a shared main number (#724).** A Teams line's number takes an
   extension, `+15550100;ext=201`, so Teams users no longer each need a number of their own. The extension is sent
   in the Request-URI of a call to Teams and read from the caller a call from Teams asserts. A main number cannot be

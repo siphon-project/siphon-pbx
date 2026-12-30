@@ -153,6 +153,10 @@ pub async fn render(state: &AppState) -> String {
         state.release
     );
 
+    // First, and from the pool itself rather than a query, so a scrape still says how full the pool is while
+    // every connection is held, which is exactly when it is wanted.
+    database_pool_metrics(&mut out, state.database.pool_status());
+
     let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
     metric(
         &mut out,
@@ -583,6 +587,45 @@ fn labelled<V: std::fmt::Display>(
     }
 }
 
+/// How full the database pool is. Every call's flow is looked up through it.
+fn database_pool_metrics(out: &mut String, status: siphon_pbx_core::db::PoolStatus) {
+    metric(
+        out,
+        "siphon_pbx_database_pool_connections",
+        "gauge",
+        "How many database connections the pool holds at most.",
+        status.size,
+    );
+    metric(
+        out,
+        "siphon_pbx_database_pool_in_use",
+        "gauge",
+        "Database connections borrowed now.",
+        status.in_use,
+    );
+    metric(
+        out,
+        "siphon_pbx_database_pool_idle",
+        "gauge",
+        "Database connections open and not borrowed.",
+        status.idle,
+    );
+    metric(
+        out,
+        "siphon_pbx_database_pool_waiting",
+        "gauge",
+        "Callers waiting for a database connection.",
+        status.waiting,
+    );
+    metric(
+        out,
+        "siphon_pbx_database_slow_acquires_total",
+        "counter",
+        "Database connections that took longer than half a second to get.",
+        status.slow_acquires,
+    );
+}
+
 /// What the live adapter is doing. Rendered whether or not this process takes live calls, so a graph
 /// shows zero rather than a gap.
 fn live_call_metrics(out: &mut String, live: &siphon_pbx_core::live_calls::LiveCallsSnapshot) {
@@ -985,6 +1028,35 @@ mod tests {
             assert!(
                 out.lines().any(|candidate| candidate == line),
                 "missing {line:?} in\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_database_pool_is_told_by_how_full_it_is_and_how_often_it_was_slow() {
+        let mut out = String::new();
+        database_pool_metrics(
+            &mut out,
+            siphon_pbx_core::db::PoolStatus {
+                size: 16,
+                in_use: 16,
+                idle: 0,
+                waiting: 6,
+                slow_acquires: 5,
+            },
+        );
+        for line in [
+            "# TYPE siphon_pbx_database_pool_connections gauge",
+            "siphon_pbx_database_pool_connections 16",
+            "siphon_pbx_database_pool_in_use 16",
+            "siphon_pbx_database_pool_idle 0",
+            "siphon_pbx_database_pool_waiting 6",
+            "# TYPE siphon_pbx_database_slow_acquires_total counter",
+            "siphon_pbx_database_slow_acquires_total 5",
+        ] {
+            assert!(
+                out.lines().any(|candidate| candidate == line),
+                "{line} missing from:\n{out}"
             );
         }
     }

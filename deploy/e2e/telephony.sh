@@ -577,6 +577,11 @@ compose() {
   docker compose --project-name "$project" "${layers[@]}" -f "$work/image.yml" "$@"
 }
 
+# compose, given at most 15 seconds: for what the failure report reads from a stack that may be stuck.
+bounded_compose() {
+  timeout 15 docker compose --project-name "$project" "${layers[@]}" -f "$work/image.yml" "$@"
+}
+
 # The arguments that put a SIPp container where it can reach the stack: inside the shared namespace
 # when the stack has one, on the host's own when every service is already there.
 sipp_network() {
@@ -731,6 +736,21 @@ finish() {
         printf '\n===== %s (last 200 lines)\n' "$service" >&2
         compose logs --no-color --no-log-prefix --tail 200 "$service" >&2 2>&1 || true
       done
+      # What tells a database that was slow to answer from a pool something held: how full siphon-pbx's pool
+      # is and how often a connection was slow to get (each slow one also logged a warning, above), what
+      # every database session is doing now, and Postgres's own log, where a checkpoint that took seconds to
+      # write shows. Each is bounded in time, since a stuck stack is one reason to be here.
+      printf '\n===== siphon-pbx: database pool\n' >&2
+      bounded_compose exec -T siphon-pbx bash -c \
+        'exec 3<>/dev/tcp/"$1"/9109; printf "GET /metrics HTTP/1.0\r\nHost: metrics\r\n\r\n" >&3; cat <&3' \
+        metrics "$stack_address" 2>&1 | grep -E '^siphon_pbx_database_' >&2 || true
+      printf '\n===== postgres: sessions\n' >&2
+      bounded_compose exec -T postgres psql -U siphon_pbx -d siphon_pbx -X -c "
+        SELECT pid, application_name, state, wait_event_type, wait_event,
+               now() - query_start AS running_for, now() - xact_start AS transaction_for, left(query, 160) AS query
+        FROM pg_stat_activity WHERE datname = current_database() ORDER BY query_start" >&2 2>&1 || true
+      printf '\n===== postgres (last 200 lines)\n' >&2
+      compose logs --no-color --no-log-prefix --tail 200 postgres >&2 2>&1 || true
     fi
   fi
   if [ "${KEEP:-0}" != 1 ]; then
