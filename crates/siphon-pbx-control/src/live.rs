@@ -599,6 +599,34 @@ impl CallControl for LiveCall {
         })
     }
 
+    fn accept_refer_controller(&self, timeout_secs: u32) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .accept_refer_controller(Some(timeout_secs))
+                .await
+                .map_err(verb_error)
+        })
+    }
+
+    fn complete_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .complete_refer(code, Some(reason))
+                .await
+                .map_err(verb_error)
+        })
+    }
+
+    fn unbridge(&self) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .unbridge(None)
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
     fn refer(&self, to: String) -> VerbFuture<'_> {
         Box::pin(async move { self.call.refer(&to).await.map_err(verb_error) })
     }
@@ -1472,6 +1500,9 @@ pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
                 }))
             }
         },
+        // A transfer this application accepted to carry out ran past its deadline: siphon-sip has told the phone
+        // it failed and refuses a later report.
+        SipEvent::TransferTimedOut => Some(CallInput::ReferTimedOut),
         // The tee's socket is open and the engine has settled the wire shape. Carried rather than
         // only logged because the shape is the one thing about a tee this side cannot work out: the
         // engine degrades `direction: both` to caller-only on a call with one party, and then forces

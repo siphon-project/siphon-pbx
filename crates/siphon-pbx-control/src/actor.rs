@@ -51,7 +51,9 @@ use crate::resolve::{FlowResolver, Peer, Resolution, TeamsLookup};
 use crate::unroutable::{self, UnroutableCalls};
 
 mod consult_recording;
+mod consult_transfer;
 use consult_recording::take_a_source_off;
+use consult_transfer::HandOver;
 mod listener_join;
 pub use listener_join::TookParty;
 mod recording_stop;
@@ -278,6 +280,9 @@ pub enum CallInput {
     /// on the call then do — so this is answered by the call's actor beside the flow rather than
     /// through it. It leaves the call exactly as it was, whichever way it is answered.
     TransferRequested(crate::transfer::Requested),
+    /// A transfer this application accepted to carry out itself ran past siphon-sip's deadline for it
+    /// (`TransferTimedOut`): the referrer has been told `503`, and there is nothing left to report to it.
+    ReferTimedOut,
     /// The media engine has the transcriber's socket open and is copying the call's audio to it, in this
     /// shape. Not a flow event: the flow was told the transcription started when the verb was accepted,
     /// which is also when the engine had already dialled the socket.
@@ -1662,6 +1667,8 @@ pub(crate) async fn run_flow(
         unsupported: Vec::new(),
         transfer_permit: None,
         consult: None,
+        consult_transfer: None,
+        rejoining: false,
         pickup: None,
         remote_audio: None,
         ended_by_the_console: None,
@@ -1757,6 +1764,26 @@ pub(crate) async fn run_flow(
                     }
                     Some(CallInput::VoiceBotGone { ref reason }) if calling.joined.is_some() => {
                         calling.the_joined_bot_is_gone(reason, &mut executor, services).await;
+                        continue;
+                    }
+                    // The transfer a consult's phone asked for is being carried out: the caller was moved off the
+                    // consult and is being rung through to the target, and how that ring ends settles it. Kept from
+                    // the flow, which is past this call.
+                    Some(CallInput::RingAnswered) if calling.consult_transfer.is_some() => {
+                        calling.the_consult_transfer_landed().await;
+                        continue;
+                    }
+                    Some(outcome @ (CallInput::RingBusy | CallInput::RingUnavailable { .. } | CallInput::RingNoAnswer))
+                        if calling.consult_transfer.is_some() => {
+                        calling.the_consult_transfer_failed(&outcome).await;
+                        continue;
+                    }
+                    Some(CallInput::Branch(branch)) if calling.consult_transfer.is_some() => {
+                        let _ = calling.keep_branch(branch, services, &tenant).await;
+                        continue;
+                    }
+                    Some(CallInput::ReferTimedOut) => {
+                        calling.the_consult_transfer_timed_out().await;
                         continue;
                     }
                     Some(CallInput::PickUpByAnotherPhone { by, channel, answer }) => {
@@ -1908,8 +1935,12 @@ pub(crate) async fn run_flow(
                     // to the flow: it is not a verdict on the consult.
                     Some(CallInput::Consult(crate::consult::ConsultInput::TransferRequested(requested))) => {
                         calling
-                            .answer_the_consults_transfer(requested, directory.as_ref())
+                            .answer_the_consults_transfer(requested, directory.as_ref(), services, &tenant)
                             .await;
+                        continue;
+                    }
+                    Some(CallInput::Consult(crate::consult::ConsultInput::TransferTimedOut)) => {
+                        calling.the_consult_transfer_timed_out().await;
                         continue;
                     }
                     // The consult of a warm transfer: its leg and its bot's verdict, read here into what the
@@ -2669,6 +2700,12 @@ struct Calling<'a> {
     /// The consult of a voice bot's warm transfer, from the moment it is placed until it is hung up or,
     /// joined to the caller, the call is over.
     consult: Option<ActiveConsult>,
+    /// The transfer the consult's phone asked for, which this call is carrying out by moving the caller to the
+    /// target itself. See [`consult_transfer`].
+    consult_transfer: Option<consult_transfer::ConsultTransfer>,
+    /// The caller and the consult were bridged again after a transfer failed, and the bridge has not been
+    /// reported yet.
+    rejoining: bool,
     /// A pickup of this call whose bridge has been asked for and not yet reported on. See [`JoiningPickup`].
     pickup: Option<JoiningPickup>,
     /// Who ended the call from the console, once a hang-up they asked for was carried out. The call's
@@ -4029,85 +4066,6 @@ impl Calling<'_> {
         }
     }
 
-    /// Answer the REFER the phone of a warm transfer's consult sent, which siphon-sip holds on the consult's call
-    /// and declines `603` at its decision deadline unless it is answered.
-    ///
-    /// **Never carried out, always answered.** The consult is a call of its own bridged to the caller's, and
-    /// siphon-sip's terminated transfer moves the legs of the call the REFER arrived on, which is not the one the
-    /// caller is on. So the answer is a refusal with a phrase of its own, at once, in one of two states: the
-    /// caller not joined yet (the bot is still asking its question) and the caller joined (a transfer that would
-    /// be allowed on any other call, refused for what the pair cannot do; one that would be refused anyway is
-    /// refused for that, by the same rules a dialled leg's is). The gap is written up upstream.
-    async fn answer_the_consults_transfer(
-        &mut self,
-        requested: crate::transfer::Requested,
-        directory: &StaticDirectory,
-    ) {
-        let Some(consult) = self.consult.as_ref() else {
-            tracing::warn!(
-                sip_call_id = self.sip_call_id,
-                refer_to = requested.refer_to,
-                "a phone asked to transfer a warm transfer's consult after the consult was gone; nothing to answer"
-            );
-            return;
-        };
-        let consult_extension = consult.extension.as_deref().map(ExtensionId::from);
-        let refusal = if consult.joined {
-            let referrer = if consult_extension
-                .as_ref()
-                .is_some_and(|extension| directory.rings_teams(extension))
-            {
-                crate::transfer::Referrer::ThroughTeams
-            } else {
-                crate::transfer::Referrer::Dialled {
-                    extension: consult_extension.as_ref(),
-                }
-            };
-            match crate::transfer::verdict(&requested, &referrer, directory) {
-                crate::transfer::Verdict::Refuse(refusal) => refusal,
-                crate::transfer::Verdict::Carry(carry) => {
-                    crate::transfer::Refusal::OnTheConsult(crate::transfer::OnTheConsult::Joined {
-                        asked: match carry {
-                            crate::transfer::Carry::ToExtension(extension) => {
-                                crate::transfer::Asked::ToExtension(extension)
-                            }
-                            crate::transfer::Carry::Outside(number) => {
-                                crate::transfer::Asked::Outside(number)
-                            }
-                        },
-                    })
-                }
-            }
-        } else {
-            crate::transfer::Refusal::OnTheConsult(crate::transfer::OnTheConsult::BotStillTalking)
-        };
-        tracing::info!(
-            sip_call_id = self.sip_call_id,
-            consult_sip_call_id = consult.sip_call_id,
-            refer_to = requested.refer_to,
-            attended = requested.attended,
-            referring_extension = consult_extension.as_ref().map(ExtensionId::as_str),
-            joined = consult.joined,
-            code = refusal.code(),
-            why = refusal.why(),
-            "the phone of a warm transfer's consult asked to transfer and it was declined"
-        );
-        if let Err(error) = consult
-            .control
-            .reject_refer(refusal.code(), refusal.reason())
-            .await
-        {
-            tracing::warn!(
-                sip_call_id = self.sip_call_id,
-                consult_sip_call_id = consult.sip_call_id,
-                %error,
-                code = refusal.code(),
-                "declining the consult phone's transfer failed; siphon-sip's own decision deadline will \
-                 answer the phone instead"
-            );
-        }
-    }
-
     /// The number of the party a transfer **leaves on the call** — never the referrer's.
     ///
     /// A transfer hands over the party that did *not* ask for it, so which of the call's two parties
@@ -4277,12 +4235,13 @@ impl Calling<'_> {
             .iter()
             .any(|target| matches!(target, RingTarget::Browser(registered) if *registered == aor));
         match self
-            .control
-            .accept_refer_to_aor(
-                aor.clone(),
-                presented,
-                self.caller_origin,
-                browser_only,
+            .hand_the_other_party_over(
+                HandOver::ToAor {
+                    aor: aor.clone(),
+                    presented,
+                    browser_only,
+                },
+                Some(extension),
                 via,
             )
             .await
@@ -4330,8 +4289,14 @@ impl Calling<'_> {
         services: &Services,
     ) -> Option<crate::transfer::Refusal> {
         match self
-            .control
-            .accept_refer_to_node(leg.clone(), presented, self.caller_origin, via)
+            .hand_the_other_party_over(
+                HandOver::ToNode {
+                    leg: leg.clone(),
+                    presented,
+                },
+                Some(extension),
+                via,
+            )
             .await
         {
             Ok(()) => {
@@ -4377,8 +4342,7 @@ impl Calling<'_> {
     ) -> Option<crate::transfer::Refusal> {
         let target = leg.first_hop().uri.clone();
         match self
-            .control
-            .accept_refer_to_teams(leg, self.caller_origin, via)
+            .hand_the_other_party_over(HandOver::ToTeams(leg), Some(extension), via)
             .await
         {
             Ok(()) => {
@@ -4422,6 +4386,11 @@ impl Calling<'_> {
         extension_number: Option<String>,
         started_at: jiff::Timestamp,
     ) {
+        // A transfer carried out for a consult's phone is a dial for the caller, whose branches are the legs
+        // the call records; a leg opened here would wait for a `PeerReplaced` that never comes.
+        if self.consult_transfer.is_some() {
+            return;
+        }
         self.close_the_transfer_leg();
         self.transfer_legs_opened += 1;
         self.transfer_leg = Some(PendingTransferLeg {
@@ -4746,8 +4715,7 @@ impl Calling<'_> {
         // caller's own origin is what names it — see [`Self::caller_origin`] and the note on
         // `accept_refer_out`.
         match self
-            .control
-            .accept_refer_out(leg, self.caller_origin, via)
+            .hand_the_other_party_over(HandOver::Out(leg), None, via)
             .await
         {
             Ok(()) => {
@@ -9729,6 +9697,9 @@ impl Calling<'_> {
     /// This call's bridge formed (its `ChannelBridged`): whatever was waiting on one is settled, a warm
     /// transfer's join or a pickup, and the event is what tells the flow so. At most one is waiting.
     async fn the_bridge_formed(&mut self, services: &Services) -> Option<Event> {
+        if self.the_rejoin_formed() {
+            return None;
+        }
         if let Some(event) = self.the_consult_is_joined(services) {
             return Some(event);
         }
@@ -9752,6 +9723,10 @@ impl Calling<'_> {
             None => stage.to_owned(),
         };
         let stage = stage.as_str();
+        if self.rejoining {
+            self.the_rejoin_failed(stage, code).await;
+            return None;
+        }
         if let Some(event) = self.the_consults_bridge_failed(stage, code) {
             return Some(event);
         }
@@ -11186,6 +11161,9 @@ impl Calling<'_> {
             Some(CallInput::TransferRequested(_)) => Event::CommandFailed {
                 reason: "a transfer request reached the flow".to_owned(),
             },
+            Some(CallInput::ReferTimedOut) => Event::CommandFailed {
+                reason: "a transfer's timeout reached the flow".to_owned(),
+            },
             // Likewise. A tee is a record of the call rather than a part of it, so neither its start nor
             // its end is ever a decision for the flow; both are logged where they arrive.
             Some(CallInput::TeeAttached { .. } | CallInput::TeeEnded { .. }) => {
@@ -12535,6 +12513,12 @@ pub(crate) mod tests {
         /// the wire that distinguishes our answer from the `603 Decline` siphon-sip sends itself when
         /// the decision deadline expires.
         RejectRefer(u16, &'static str),
+        /// The pending REFER was accepted for the application to carry out, with this many seconds to report.
+        AcceptReferController(u32),
+        /// How a transfer the application carried out went, as the phone is told.
+        CompleteRefer(u16, &'static str),
+        /// The call's bridge was taken down.
+        Unbridge,
         /// A transfer carried out to one of the organisation's own phones: the address-of-record rung,
         /// and who that phone is shown as calling. Both are carried because both are the feature: the
         /// address-of-record is the only form that reaches a phone registered over TLS behind a proxy,
@@ -12725,6 +12709,8 @@ pub(crate) mod tests {
         /// are the people on it. A transfer arrives exactly there, and `preload` would deliver it
         /// before the dial had even been placed.
         while_connected: Vec<CallInput>,
+        /// What follows a ring that failed: the call carries on, so a test that wants it over says so.
+        after_a_failed_ring: Vec<CallInput>,
         /// Somebody ends the call from the console, by this name, once its phones are ringing.
         console_end_by: Option<&'static str>,
         /// Somebody switches the call's translation on (`true`) or off (`false`) from the console, in this order,
@@ -13009,6 +12995,8 @@ pub(crate) mod tests {
         branches: Vec<CallInput>,
         while_the_phones_ring: Vec<CallInput>,
         while_connected: Vec<CallInput>,
+        /// What follows a ring that failed: the call carries on, so a test that wants it over says so.
+        after_a_failed_ring: Vec<CallInput>,
         /// The caller never hangs up: the plan's console steps end the call.
         hold_open: bool,
         reject_refer: Result<(), VerbError>,
@@ -13124,6 +13112,7 @@ pub(crate) mod tests {
                 branches: plan.branches.clone(),
                 while_the_phones_ring: plan.while_the_phones_ring.clone(),
                 while_connected: plan.while_connected.clone(),
+                after_a_failed_ring: plan.after_a_failed_ring.clone(),
                 hold_open: !plan.console_translation.is_empty()
                     || !plan.relayed_transfers.is_empty()
                     || plan.caller_hangs_up_after.is_some(),
@@ -13471,6 +13460,21 @@ pub(crate) mod tests {
                 }
                 result
             })
+        }
+
+        fn accept_refer_controller(&self, timeout_secs: u32) -> VerbFuture<'_> {
+            self.record(Verb::AcceptReferController(timeout_secs));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn complete_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
+            self.record(Verb::CompleteRefer(code, reason));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn unbridge(&self) -> VerbFuture<'_> {
+            self.record(Verb::Unbridge);
+            Box::pin(async { Ok(()) })
         }
 
         fn reject_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
@@ -14027,7 +14031,10 @@ pub(crate) mod tests {
                             follow.push(bye());
                         }
                     }
-                    Some(other) => follow.push(other.input()),
+                    Some(other) => {
+                        follow.push(other.input());
+                        follow.extend(self.after_a_failed_ring.clone());
+                    }
                     None => {}
                 }
                 follow
@@ -20473,12 +20480,15 @@ pub(crate) mod tests {
         handover
     }
 
+    /// How a consult's phone was answered: the verb, the status and the phrase.
+    type Answered = (&'static str, u16, &'static str);
+
     /// A warm transfer's consult leg, as the actor drives it: every verb it was sent, in order.
     struct FakeConsultLeg {
         channel: String,
         verbs: Arc<Mutex<Vec<&'static str>>>,
-        /// The status and phrase of every REFER the leg's phone was answered.
-        refusals: Arc<Mutex<Vec<(u16, &'static str)>>>,
+        /// How the leg's phone was answered, in order: the verb, the status and the phrase.
+        answers: Arc<Mutex<Vec<Answered>>>,
         detach: Result<(), VerbError>,
     }
 
@@ -20630,11 +20640,24 @@ pub(crate) mod tests {
         fn release_party(&self, _party: siphon_pbx_core::call_join::JoinParty) -> VerbFuture<'_> {
             self.did("release_party")
         }
-        fn reject_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
-            self.refusals
+        fn accept_refer_controller(&self, _timeout_secs: u32) -> VerbFuture<'_> {
+            self.did("accept_refer_controller")
+        }
+        fn complete_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
+            self.answers
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push((code, reason));
+                .push(("complete_refer", code, reason));
+            self.did("complete_refer")
+        }
+        fn unbridge(&self) -> VerbFuture<'_> {
+            self.did("unbridge")
+        }
+        fn reject_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
+            self.answers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(("reject_refer", code, reason));
             self.did("reject_refer")
         }
         fn refer(&self, _to: String) -> VerbFuture<'_> {
@@ -20766,7 +20789,7 @@ pub(crate) mod tests {
         inputs: mpsc::Sender<CallInput>,
         placements: Arc<Mutex<Vec<crate::originate::Placement>>>,
         leg_verbs: Arc<Mutex<Vec<&'static str>>>,
-        leg_refusals: Arc<Mutex<Vec<(u16, &'static str)>>>,
+        leg_answers: Arc<Mutex<Vec<Answered>>>,
         /// The consult leg's own event stream, held open so it does not read as a lost connection.
         held: Mutex<Vec<mpsc::Sender<crate::originate::Heard>>>,
         /// What each consult's bot is told, read off its session as the bot would read it.
@@ -20815,7 +20838,7 @@ pub(crate) mod tests {
             let leg = FakeConsultLeg {
                 channel: channel.clone(),
                 verbs: Arc::clone(&self.leg_verbs),
-                refusals: Arc::clone(&self.leg_refusals),
+                answers: Arc::clone(&self.leg_answers),
                 detach: self.detach.clone().map_or(Ok(()), Err),
             };
             Box::pin(async move {
@@ -20885,8 +20908,8 @@ pub(crate) mod tests {
         consult_placements: Vec<crate::originate::Placement>,
         /// Every verb the consult's leg was sent, in order.
         consult_verbs: Vec<&'static str>,
-        /// Every REFER the consult's phone sent, as it was answered: status and reason phrase.
-        consult_refusals: Vec<(u16, &'static str)>,
+        /// Every REFER the consult's phone sent, as it was answered: the verb, the status and the phrase.
+        consult_answers: Vec<Answered>,
         /// What each consult's bot was told, by the address it was dialled at.
         consult_briefs: Vec<(String, SessionBrief)>,
         /// How many voice sessions were still open when the call ended. Always zero: a session names one
@@ -21409,7 +21432,7 @@ pub(crate) mod tests {
             stand_in_for_ringing_calls(&plan, &ringing, &sender, &pickups_asked).await;
         let placements = Arc::new(Mutex::new(Vec::new()));
         let leg_verbs = Arc::new(Mutex::new(Vec::new()));
-        let leg_refusals = Arc::new(Mutex::new(Vec::new()));
+        let leg_answers = Arc::new(Mutex::new(Vec::new()));
         let consult_briefs = Arc::new(Mutex::new(Vec::new()));
         let placer = Arc::new(FakePlacer {
             refused: plan.consult_refused.clone(),
@@ -21418,7 +21441,7 @@ pub(crate) mod tests {
             inputs: sender.clone(),
             placements: Arc::clone(&placements),
             leg_verbs: Arc::clone(&leg_verbs),
-            leg_refusals: Arc::clone(&leg_refusals),
+            leg_answers: Arc::clone(&leg_answers),
             held: Mutex::new(Vec::new()),
             sessions: Arc::clone(&voice_sessions),
             briefs: Arc::clone(&consult_briefs),
@@ -21547,7 +21570,7 @@ pub(crate) mod tests {
             remote_discarded: announcements.discarded(),
             consult_placements: cloned(&placements),
             consult_verbs: cloned(&leg_verbs),
-            consult_refusals: cloned(&leg_refusals),
+            consult_answers: cloned(&leg_answers),
             consult_briefs: cloned(&consult_briefs),
             // A session store that has not drained by the time a call is over is a leak, and every call
             // in this suite passes through here — so the check rides on all of them rather than on one.
@@ -35403,13 +35426,15 @@ pub(crate) mod tests {
         ))
     }
 
-    /// A warm transfer to `manager` whose consult phone presses transfer `to`, either while the bot is still
-    /// asking its question (`joined` false: the destination answered and nothing more) or after the caller is
-    /// joined to it. Returns what the consult's phone was answered.
+    /// What a warm transfer to `manager` does when its consult's phone presses transfer: while the bot is
+    /// still asking its question (`joined` false), or once the caller is joined, with the ring for the caller
+    /// going as `plan` says and `after` delivered once the phone has pressed it.
     async fn consult_phone_transfers(
         refer: CallInput,
         joined: bool,
-    ) -> (Finished, Vec<(u16, &'static str)>) {
+        plan: Plan,
+        after: Vec<CallInput>,
+    ) -> Finished {
         use crate::consult::ConsultInput;
         let mut after_consult = vec![consult(ConsultInput::Answered)];
         if joined {
@@ -35417,83 +35442,242 @@ pub(crate) mod tests {
             after_consult.push(CallInput::MediaSessionReplaced { anchored: true });
         }
         after_consult.push(refer);
-        after_consult.push(if joined {
-            CallInput::Ended {
-                reason: "bye".to_owned(),
-                code: None,
-                initiator: None,
-            }
-        } else {
-            consult(ConsultInput::Declined {
-                reason: "in a meeting".to_owned(),
-            })
-        });
-        let (finished, _answer) = warm_call(after_consult, Plan::default()).await;
-        let refusals = finished.consult_refusals.clone();
-        (finished, refusals)
+        after_consult.extend(after);
+        let (finished, _answer) = warm_call(after_consult, plan).await;
+        finished
+    }
+
+    /// The call ends, as a caller's hang-up does.
+    fn caller_hangs_up() -> CallInput {
+        CallInput::Ended {
+            reason: "bye".to_owned(),
+            code: None,
+            initiator: None,
+        }
+    }
+
+    /// What the consult's phone was answered, as `(verb, status, phrase)`.
+    fn answered_to(finished: &Finished, verb: &str) -> Vec<(u16, &'static str)> {
+        finished
+            .consult_answers
+            .iter()
+            .filter(|(answered, _, _)| *answered == verb)
+            .map(|(_, code, reason)| (*code, *reason))
+            .collect()
+    }
+
+    /// Where `wanted` first appears among a call's verbs, so an order can be asserted.
+    fn at_verb(finished: &Finished, wanted: impl Fn(&Verb) -> bool) -> Option<usize> {
+        finished.verbs.iter().position(wanted)
     }
 
     /// **Before the caller is joined, the consult phone's REFER is refused at once, with a phrase of its own.**
     /// siphon-sip held it on the consult's call and would decline it `603 Decline` at its deadline with no cause.
-    /// The positive control is the joined case below, refused with a different phrase: the two states are told
-    /// apart on the wire, so this is not one refusal that every REFER on a consult gets.
+    /// The positive control is the joined case in the next tests, which is accepted and carried out: the two
+    /// states are told apart, so this is not one refusal every REFER on a consult gets.
     #[tokio::test(start_paused = true)]
     async fn a_refer_from_the_consult_phone_before_the_join_is_refused_at_once_with_its_own_phrase()
     {
-        let (finished, refusals) = consult_phone_transfers(
-            consult_phone_presses_transfer("sip:203@office.test", false),
+        let finished = consult_phone_transfers(
+            consult_phone_presses_transfer("sip:202@office.test", false),
             false,
+            Plan::default(),
+            vec![consult(crate::consult::ConsultInput::Declined {
+                reason: "in a meeting".to_owned(),
+            })],
         )
         .await;
-        assert_eq!(refusals, vec![(603, "Consult In Progress")]);
-        assert!(
-            finished.consult_verbs.contains(&"reject_refer"),
-            "{:?}",
-            finished.consult_verbs
+        assert_eq!(
+            answered_to(&finished, "reject_refer"),
+            vec![(603, "Consult In Progress")]
         );
-        // Nothing was carried out for it: neither leg was handed anywhere.
-        assert!(!finished.consult_verbs.contains(&"accept_refer"));
-        let (_, joined) = consult_phone_transfers(
-            consult_phone_presses_transfer("sip:203@office.test", false),
-            true,
-        )
-        .await;
-        assert_eq!(joined, vec![(603, "Joined Call Cannot Transfer")]);
+        assert!(!finished.consult_verbs.contains(&"accept_refer_controller"));
+        assert!(at_verb(&finished, |verb| matches!(verb, Verb::Unbridge)).is_none());
     }
 
-    /// **After the join, a REFER to an extension is answered, never left to the deadline, and never carried out
-    /// by a verb that would move the wrong call.** The positive control is that the caller's own transfer, on a
-    /// call that is not a consult's, is still carried out (see `a_transfer_to_an_extension_rings_its_registered_address_and_shows_the_party_handed_over`).
+    /// **After the join, a REFER to an extension is carried out**: accepted for the application to carry out, the
+    /// caller taken off the consult and rung through to the target the way a ring reaches an extension (bridged
+    /// onto the caller's anchor, so ringback), and on answer the phone is told `200` **before** its leg is hung
+    /// up. The control is the refusal beside it: none is sent.
     #[tokio::test(start_paused = true)]
-    async fn a_refer_from_the_consult_phone_after_the_join_is_answered_and_nothing_is_moved() {
-        let (finished, refusals) = consult_phone_transfers(
-            consult_phone_presses_transfer("sip:203@office.test", false),
+    async fn a_refer_from_the_consult_phone_after_the_join_moves_the_caller_to_the_target() {
+        let finished = consult_phone_transfers(
+            consult_phone_presses_transfer("sip:202@office.test", false),
             true,
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            Vec::new(),
         )
         .await;
-        assert_eq!(refusals, vec![(603, "Joined Call Cannot Transfer")]);
+        assert_eq!(
+            finished.consult_verbs,
+            vec![
+                "detach_bot",
+                "accept_refer_controller",
+                "complete_refer",
+                "hangup"
+            ],
+            "the report goes before the leg is released"
+        );
+        assert_eq!(answered_to(&finished, "complete_refer"), vec![(200, "OK")]);
+        assert!(answered_to(&finished, "reject_refer").is_empty());
+        let unbridged = at_verb(&finished, |verb| matches!(verb, Verb::Unbridge));
+        let dialled = at_verb(&finished, |verb| {
+            matches!(
+                verb,
+                Verb::Dial(targets, _, _, WhenAnswered::BridgeOntoTheCallersAnchor)
+                    if matches!(targets.as_slice(), [RingTarget::Aor(aor)] if aor == "sip:202@office.test")
+            )
+        });
         assert!(
-            transfers_to_a_phone(&finished).is_empty() && transfers_out(&finished).is_empty(),
+            matches!((unbridged, dialled), (Some(off), Some(on)) if off < on),
+            "the caller comes off the consult, then the target is rung for them: {:?}",
+            finished.verbs
+        );
+        // Not through siphon-sip's terminated transfer, which would move the wrong call.
+        assert!(transfers_to_a_phone(&finished).is_empty());
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::Transferred)
+        );
+    }
+
+    /// A target that is busy: the phone is told `486`, and the caller and the consult are bridged again so the
+    /// two are talking as they were. The control is that the consult is not hung up by the failure.
+    #[tokio::test(start_paused = true)]
+    async fn a_refer_to_a_busy_target_tells_the_phone_486_and_puts_the_caller_back_with_it() {
+        let finished = consult_phone_transfers(
+            consult_phone_presses_transfer("sip:202@office.test", false),
+            true,
+            Plan {
+                ring: Some(RingResult::Busy),
+                after_a_failed_ring: vec![caller_hangs_up()],
+                ..Plan::default()
+            },
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(
+            answered_to(&finished, "complete_refer"),
+            vec![(486, "Busy Here")]
+        );
+        let dialled = at_verb(&finished, |verb| matches!(verb, Verb::Dial(..)));
+        let rejoined = finished
+            .verbs
+            .iter()
+            .rposition(|verb| matches!(verb, Verb::Bridge(_)));
+        assert!(
+            matches!((dialled, rejoined), (Some(dialled), Some(rejoined)) if dialled < rejoined),
+            "the caller is bridged to the consult again after the failed ring: {:?}",
+            finished.verbs
+        );
+        // The phone is told before anything ends it, and is not released by the failure itself: the only
+        // hang-up is the one the call's own end brings.
+        assert_eq!(
+            finished.consult_verbs,
+            vec![
+                "detach_bot",
+                "accept_refer_controller",
+                "complete_refer",
+                "hangup"
+            ]
+        );
+    }
+
+    /// A target nobody answers: `480`, and the caller is back with the phone.
+    #[tokio::test(start_paused = true)]
+    async fn a_refer_to_a_target_nobody_answers_tells_the_phone_480_and_puts_the_caller_back_with_it()
+     {
+        let finished = consult_phone_transfers(
+            consult_phone_presses_transfer("sip:202@office.test", false),
+            true,
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                after_a_failed_ring: vec![caller_hangs_up()],
+                ..Plan::default()
+            },
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(
+            answered_to(&finished, "complete_refer"),
+            vec![(480, "Temporarily Unavailable")]
+        );
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .rposition(|verb| matches!(verb, Verb::Bridge(_)))
+                > at_verb(&finished, |verb| matches!(verb, Verb::Dial(..))),
             "{:?}",
             finished.verbs
         );
-        assert!(!finished.consult_verbs.contains(&"accept_refer"));
     }
 
-    /// An attended transfer from a joined consult phone is refused as an attended transfer is anywhere else, not
-    /// as the joined-call case: the same rules judge the REFER as for a leg the call dialled.
+    /// The deadline siphon-sip gave the report passes while the target rings: the phone has been told `503` by
+    /// siphon-sip, so this call does not report again, cancels the ring, and puts the caller back. The control
+    /// is the `486` above, which does report.
     #[tokio::test(start_paused = true)]
-    async fn an_attended_refer_from_a_joined_consult_phone_is_refused_as_an_attended_transfer_is() {
-        let (_, refusals) = consult_phone_transfers(
-            consult_phone_presses_transfer("sip:203@office.test", true),
+    async fn a_transfer_that_runs_past_its_deadline_is_not_reported_again_and_the_ring_is_cancelled()
+     {
+        let finished = consult_phone_transfers(
+            consult_phone_presses_transfer("sip:202@office.test", false),
             true,
+            Plan {
+                // The ring is still going when the deadline passes: its outcome follows the cancel.
+                ring: None,
+                after_cancel: vec![vec![
+                    CallInput::RingUnavailable { code: Some(487) },
+                    caller_hangs_up(),
+                ]],
+                ..Plan::default()
+            },
+            vec![consult(crate::consult::ConsultInput::TransferTimedOut)],
         )
         .await;
-        assert_eq!(refusals, vec![(603, "Transfer Not Available")]);
+        assert!(
+            answered_to(&finished, "complete_refer").is_empty(),
+            "{:?}",
+            finished.consult_answers
+        );
+        assert!(
+            at_verb(&finished, |verb| matches!(verb, Verb::CancelDial(_))).is_some(),
+            "{:?}",
+            finished.verbs
+        );
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .rposition(|verb| matches!(verb, Verb::Bridge(_)))
+                > at_verb(&finished, |verb| matches!(verb, Verb::CancelDial(_))),
+            "the caller is put back with the phone after the ring is cancelled: {:?}",
+            finished.verbs
+        );
+    }
+
+    /// An attended transfer from a joined consult phone is refused as an attended transfer is anywhere else:
+    /// the same rules judge the REFER as for a leg the call dialled, and nothing is moved.
+    #[tokio::test(start_paused = true)]
+    async fn an_attended_refer_from_a_joined_consult_phone_is_refused_as_an_attended_transfer_is() {
+        let finished = consult_phone_transfers(
+            consult_phone_presses_transfer("sip:202@office.test", true),
+            true,
+            Plan::default(),
+            vec![caller_hangs_up()],
+        )
+        .await;
+        assert_eq!(
+            answered_to(&finished, "reject_refer"),
+            vec![(603, "Transfer Not Available")]
+        );
+        assert!(at_verb(&finished, |verb| matches!(verb, Verb::Unbridge)).is_none());
     }
 
     /// A warm transfer's consult placed to a number is not one of the organisation's phones, so its REFER is
-    /// refused for that (`403`) once joined, as a dialled carrier's is.
+    /// refused for that (`403`) once joined, as a dialled carrier's is, and nothing is moved.
     #[tokio::test(start_paused = true)]
     async fn a_refer_from_a_joined_consult_to_a_number_is_refused_as_not_an_extension() {
         use crate::consult::ConsultInput;
@@ -35509,19 +35693,19 @@ pub(crate) mod tests {
                     consult(ConsultInput::Answered),
                     consult(ConsultInput::Accepted),
                     CallInput::MediaSessionReplaced { anchored: true },
-                    consult_phone_presses_transfer("sip:203@office.test", false),
-                    CallInput::Ended {
-                        reason: "bye".to_owned(),
-                        code: None,
-                        initiator: None,
-                    },
+                    consult_phone_presses_transfer("sip:202@office.test", false),
+                    caller_hangs_up(),
                 ],
                 ..Plan::default()
             },
             FakeHistory::default(),
         )
         .await;
-        assert_eq!(finished.consult_refusals, vec![(403, "Transfer Forbidden")]);
+        assert_eq!(
+            answered_to(&finished, "reject_refer"),
+            vec![(403, "Transfer Forbidden")]
+        );
+        assert!(at_verb(&finished, |verb| matches!(verb, Verb::Unbridge)).is_none());
     }
 
     /// The caller's own verbs from the moment the bot was taken off it, with everything but the warm

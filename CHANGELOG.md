@@ -23,13 +23,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
-- **A phone that took a call through a voice bot's warm transfer pressing transfer on it is answered at once.** Its
-  REFER arrives on the consult's call, which nothing answered, so siphon-sip declined it `603 Decline` at its
-  decision deadline with no cause. It is now declined within the deadline with its own reason phrase: `603 Consult
-  In Progress` while the bot is still asking its question, `603 Joined Call Cannot Transfer` once the caller is
-  joined, and the refusals a dialled leg gets for an attended transfer, a number or a Teams user. The transfer is
-  still not carried out: the caller is on the other call of a bridge, which siphon-sip's terminated transfer does
-  not move (change request filed upstream).
+- **A phone that took a call through a voice bot's warm transfer can now transfer it.** Its REFER arrives on the
+  consult's call, which nothing answered, so siphon-sip declined it `603 Decline` at its decision deadline with no
+  cause. Once the caller is joined, a transfer to an extension or to a number the outbound flow places is carried
+  out: the phone gets `202` and a `100 Trying` NOTIFY, the caller is taken off the consult and rung through to the
+  target, and when it answers the phone is told `200` and its leg is hung up. A target that is busy, does not
+  answer or cannot be reached ends in the matching NOTIFY, and the caller is put back with the phone. While the
+  bot is still asking its question the REFER is refused at once with `603 Consult In Progress`, and an attended
+  transfer, a Teams leg or a number the phone may not call get the refusals a dialled leg gets.
 
 ### Changed
 

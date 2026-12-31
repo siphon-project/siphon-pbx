@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A registered phone that is busy: it refuses what it is rung for with 486 and takes the ACK.
+-->
+<scenario name="A registered phone that is busy">
+
+  <recv request="INVITE" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 486 Busy Here
+[last_Via:]
+[last_From:]
+[last_To:];tag=busy[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="ACK" timeout="10000" />
+
+</scenario>

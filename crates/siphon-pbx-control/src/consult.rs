@@ -41,6 +41,9 @@ pub enum ConsultInput {
     /// what it holds, with the consult's own control handle, because it is the consult's call that holds the
     /// REFER and that is where siphon-sip waits for the answer.
     TransferRequested(crate::transfer::Requested),
+    /// The transfer the caller's actor accepted for that phone and is carrying out ran past siphon-sip's deadline
+    /// for it, which has told the phone it failed.
+    TransferTimedOut,
 }
 
 /// What the consult's bot is told to do, in words. One definition, in the session module beside the brief.
@@ -60,9 +63,10 @@ pub fn verdict_of(input: &ConsultInput, answered: bool) -> Option<(TransferVerdi
         }
     };
     match input {
-        ConsultInput::Answered | ConsultInput::Accepted | ConsultInput::TransferRequested(_) => {
-            None
-        }
+        ConsultInput::Answered
+        | ConsultInput::Accepted
+        | ConsultInput::TransferRequested(_)
+        | ConsultInput::TransferTimedOut => None,
         ConsultInput::Declined { reason } => Some((
             TransferVerdict::Declined,
             format!("the destination will not take the call{}", said(reason)),
@@ -122,6 +126,7 @@ pub async fn pump(
                 Some(Heard::Input(CallInput::TransferRequested(requested))) => {
                     ConsultInput::TransferRequested(requested)
                 }
+                Some(Heard::Input(CallInput::ReferTimedOut)) => ConsultInput::TransferTimedOut,
                 Some(Heard::Input(_)) => continue,
                 Some(Heard::Ended { reason, code, .. }) => ConsultInput::Ended { reason, code },
                 // A consult is not handed back across a reconnect: a caller on hold for one would wait out the

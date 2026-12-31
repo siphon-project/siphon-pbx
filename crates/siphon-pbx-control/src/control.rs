@@ -600,6 +600,26 @@ pub trait CallControl: Send + Sync + 'static {
     /// is gone. That is not an error to act on: the phone has its answer either way, and the one thing
     /// a late second answer must not do is put a second final response on a transaction that is over.
     fn reject_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_>;
+    /// Accept the pending REFER **for this application to carry out**: siphon-sip answers `202`, sends the
+    /// first sipfrag `NOTIFY` (`100 Trying`) and dials nothing. The parties are then moved with the other
+    /// verbs and the referrer told how it went with [`Self::complete_refer`], within `timeout_secs` (at most
+    /// 180), past which siphon-sip reports `503` to the referrer itself and says so with a `TransferTimedOut`
+    /// event ([`crate::actor::CallInput::ReferTimedOut`]).
+    ///
+    /// This is the one way to carry out a transfer for a pair of calls this application bridged, which
+    /// siphon-sip's own terminated transfer does not move (it re-pairs the legs of the call the REFER arrived
+    /// on). Refused `not_found` when no REFER is pending any more.
+    fn accept_refer_controller(&self, timeout_secs: u32) -> VerbFuture<'_>;
+    /// Report how a transfer accepted with [`Self::accept_refer_controller`] went: the referrer's subscription
+    /// ends with a sipfrag of `code` (a 2xx for a transfer that succeeded) and `reason`.
+    ///
+    /// **Before the referrer's leg is released**: the `NOTIFY` travels on its dialog, so afterwards this is
+    /// refused `not_found`. Refused `invalid_state` when no such transfer is open (already reported, past its
+    /// deadline, or its referrer hung up).
+    fn complete_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_>;
+    /// Break this call's bridge to another call this application owns. Both legs stay answered and owned,
+    /// held; a later [`Self::bridge`] joins them again. Refused `invalid_state` when the call is not bridged.
+    fn unbridge(&self) -> VerbFuture<'_>;
     /// Send a REFER on the caller's own leg, asking the caller's side to place the call to `to` itself:
     /// a voice bot's transfer in `refer` mode.
     ///

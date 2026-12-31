@@ -218,6 +218,18 @@ impl CallControl for Reattachable {
         let handle = self.handle();
         Box::pin(async move { handle.reject_refer(code, reason).await })
     }
+    fn accept_refer_controller(&self, timeout_secs: u32) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.accept_refer_controller(timeout_secs).await })
+    }
+    fn complete_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.complete_refer(code, reason).await })
+    }
+    fn unbridge(&self) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.unbridge().await })
+    }
     fn refer(&self, to: String) -> VerbFuture<'_> {
         let handle = self.handle();
         Box::pin(async move { handle.refer(to).await })
@@ -394,6 +406,9 @@ mod tests {
             hold_party(party: JoinParty, source: HoldSource) -> VerbFuture<'_>;
             release_party(party: JoinParty) -> VerbFuture<'_>;
             reject_refer(code: u16, reason: &'static str) -> VerbFuture<'_>;
+            accept_refer_controller(timeout_secs: u32) -> VerbFuture<'_>;
+            complete_refer(code: u16, reason: &'static str) -> VerbFuture<'_>;
+            unbridge() -> VerbFuture<'_>;
             refer(to: String) -> VerbFuture<'_>;
             accept_refer_to_node(leg: NodeLeg, presented: Option<PresentedCaller>, survivor: CallerOrigin, via: TransferVia) -> VerbFuture<'_>;
             accept_refer_out(leg: OutboundLeg, survivor: CallerOrigin, via: TransferVia) -> VerbFuture<'_>;
