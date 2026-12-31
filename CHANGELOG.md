@@ -21,6 +21,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   international rules hold; the emergency services are refused whatever the flow says. Variable names starting with `prepared.` are now the engine's: a flow that sets one
   of its own must rename it before it is published again. No migration.
 
+### Changed
+
+- **siphon-rtp 1.15.0.** Adds joining a browser's leg into another call's relay in place (`join_leg`), DTLS on
+  both legs included, with recordings, DTMF blocks, tees, SIPREC and captures carried across the join, and fixes
+  a re-offer of a call the engine answered itself, a prompt or DTMF burst cutting the other party out of
+  recordings, and two crossed joins both answering busy. siphon-pbx still refuses a warm transfer or placed call
+  to a browser-only extension until siphon-sip joins browser legs.
+
 ## [1.0.20] - 2026-12-31
 
 ### Added
