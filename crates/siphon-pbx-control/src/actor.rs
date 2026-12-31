@@ -17,12 +17,12 @@ use siphon_pbx_core::live_call_registry::{EndReply, LiveCall, LiveCallRegistry, 
 use siphon_pbx_core::trunks::{DiversionHeaders, Identification};
 use siphon_pbx_core::voice_bot_media::BotMedia;
 use siphon_pbx_core::voice_sessions::{
-    BriefOption, OriginateAnswer, OriginateRefusal, SessionBrief, SessionOwner, SessionToken,
-    StopRecordingAnswer, TransferAnswer, VoiceReport, VoiceSessions,
+    BriefOption, DialAnswer, OriginateAnswer, OriginateRefusal, SessionBrief, SessionOwner,
+    SessionToken, StopRecordingAnswer, TransferAnswer, VoiceReport, VoiceSessions,
 };
 use siphon_pbx_flow::directory::{Directory as _, StaticDirectory};
 use siphon_pbx_flow::executor::{
-    CallExecutor, CallInfo, Command, DivertTo, Event, Outcome, TimerId, VoiceOption,
+    CallExecutor, CallInfo, Command, DialPorts, DivertTo, Event, Outcome, TimerId, VoiceOption,
 };
 use siphon_pbx_flow::ids::{ExtensionId, PromptId, TransferDestinationName, TrunkId, VoiceBotId};
 use tokio::sync::mpsc;
@@ -1901,10 +1901,45 @@ pub(crate) async fn run_flow(
                             None => continue,
                         }
                     }
-                    Some(CallInput::VoiceReported { report: VoiceReport::Ready { connect, record } }) => {
-                        match calling.prepared_ready(connect, record) {
+                    Some(CallInput::VoiceReported { report: VoiceReport::Ready { connect, record, dial } }) => {
+                        // A number to dial is put to the organisation's outbound flow first, while the block
+                        // still waits: a refusal is the bot's to hear, and the block goes on waiting for its
+                        // next word. A call no longer waiting drops the reply unanswered, which the route
+                        // answers as the late callback it is.
+                        let dial = match dial {
+                            Some(asked) if calling.waiting_for_prepared() => {
+                                match calling
+                                    .refusal_of_a_prepared_number(&asked.number, services, &tenant, &directory)
+                                    .await
+                                {
+                                    None => {
+                                        asked.reply.answer(DialAnswer::Accepted);
+                                        Some(asked.number)
+                                    }
+                                    Some(refusal) => {
+                                        tracing::info!(
+                                            sip_call_id,
+                                            reason = refusal.code,
+                                            "a number a voice bot gave to dial was refused; the call still waits for it"
+                                        );
+                                        asked.reply.answer(DialAnswer::Refused {
+                                            code: refusal.code,
+                                            message: refusal.message,
+                                        });
+                                        continue;
+                                    }
+                                }
+                            }
+                            Some(asked) => Some(asked.number),
+                            None => None,
+                        };
+                        // A bot that gives a number to dial has not taken the call.
+                        let takes_the_call = dial.is_none();
+                        match calling.prepared_ready(connect, record, dial) {
                             Some(event) => {
-                                calling.the_bot_took_the_call(services).await;
+                                if takes_the_call {
+                                    calling.the_bot_took_the_call(services).await;
+                                }
                                 event
                             }
                             None => continue,
@@ -6900,11 +6935,12 @@ impl Calling<'_> {
                 bot,
                 ring,
                 max_wait_secs,
+                dial,
             } => {
                 self.prepare_voice_bot(
                     bot,
                     ring,
-                    max_wait_secs,
+                    (max_wait_secs, dial),
                     executor,
                     services,
                     directory,
@@ -7672,7 +7708,7 @@ impl Calling<'_> {
         &mut self,
         bot: VoiceBotId,
         ring: bool,
-        max_wait_secs: u16,
+        (max_wait_secs, dial): (u16, DialPorts),
         executor: &mut CallExecutor,
         services: &Services,
         directory: &StaticDirectory,
@@ -7778,7 +7814,7 @@ impl Calling<'_> {
         };
         let reports = services
             .voice_sessions
-            .open_preparing(token.clone(), &owner, brief);
+            .open_preparing(token.clone(), &owner, brief, dial);
         self.prepared = Some(PreparedBot {
             token: token.clone(),
             forwarding: tokio::spawn(forward_reports(reports, self.inputs.clone())),
@@ -7837,7 +7873,10 @@ impl Calling<'_> {
                     "the voice bot is the deployment's own runtime, which has no prepare step and is given \
                      everything when the media connection opens; it is ready"
                 );
-                Some(Event::VoiceBotReady { record: false })
+                Some(Event::VoiceBotReady {
+                    record: false,
+                    dial: None,
+                })
             }
             Ok(Prepared::NotNeeded) => None,
             Err(reason) if held.state == PreparedState::Waiting => {
@@ -7863,8 +7902,74 @@ impl Calling<'_> {
         }
     }
 
+    /// Whether the call is waiting for the bot a Prepare bot block told about it.
+    fn waiting_for_prepared(&self) -> bool {
+        self.prepared
+            .as_ref()
+            .is_some_and(|held| held.state == PreparedState::Waiting)
+    }
+
+    /// Why a number a bot gave a Prepare bot block may not be dialled, `None` when it may.
+    ///
+    /// **Put to the organisation's outbound flow, as a bot's transfer to a number is**
+    /// ([`crate::bot_transfer::route_a_number_out`]): what the bot names is whatever a language model made of a
+    /// stranger's words, so a number the outbound flow will not place (a premium or international range its
+    /// author refuses) is refused here too, although the inbound flow's own Dial out then carries the call. The
+    /// emergency services are refused whatever the flow says, as for a call a bot places. One of the
+    /// organisation's own extensions is rung by that Dial out directly, with no trunk, as a bot's transfer to
+    /// one is, so the outbound flow has nothing to say about it.
+    async fn refusal_of_a_prepared_number(
+        &self,
+        number: &str,
+        services: &Services,
+        tenant: &TenantId,
+        directory: &StaticDirectory,
+    ) -> Option<crate::bot_transfer::Refused> {
+        let plan = directory.number_plan();
+        let emergency =
+            plan.is_some_and(|plan| crate::resolve::dials_an_emergency_number(plan, number));
+        if emergency {
+            return crate::bot_transfer::route_a_number_out(
+                services.resolver.as_ref(),
+                tenant,
+                number,
+                &self.caller_number,
+                crate::bot_transfer::Emergency::Refuse,
+                services.clock.now(),
+            )
+            .await
+            .err();
+        }
+        // A number the plan reads as an extension is not put to the outbound flow: the block's Dial out
+        // sends it only over a trunk that carries extensions (a linked phone system), never to a
+        // carrier, so the toll rules have nothing to decide. Without a plan only the organisation's own
+        // extensions are known to be internal.
+        let internal = plan.is_some_and(|plan| {
+            siphon_pbx_flow::numbers::read(plan, number).destination
+                == siphon_pbx_flow::numbers::Destination::Internal
+        });
+        if internal || directory.has_extension(&ExtensionId::from(number.to_owned())) {
+            return None;
+        }
+        crate::bot_transfer::route_a_number_out(
+            services.resolver.as_ref(),
+            tenant,
+            number,
+            &self.caller_number,
+            crate::bot_transfer::Emergency::Refuse,
+            services.clock.now(),
+        )
+        .await
+        .err()
+    }
+
     /// The bot says it is ready, naming the instance that took its preparation when it did.
-    fn prepared_ready(&mut self, connect: Option<String>, record: bool) -> Option<Event> {
+    fn prepared_ready(
+        &mut self,
+        connect: Option<String>,
+        record: bool,
+        dial: Option<String>,
+    ) -> Option<Event> {
         match self.prepared.as_mut() {
             Some(held) if held.state == PreparedState::Waiting => {
                 tracing::info!(
@@ -7872,10 +7977,11 @@ impl Calling<'_> {
                     bot = %held.bot,
                     connect = connect.as_deref(),
                     record,
+                    dial = dial.as_deref(),
                     "the voice bot says it is ready for the call"
                 );
                 held.state = PreparedState::Ready { connect };
-                Some(Event::VoiceBotReady { record })
+                Some(Event::VoiceBotReady { record, dial })
             }
             _ => {
                 tracing::warn!(
@@ -11507,7 +11613,8 @@ fn command_arguments(command: &Command) -> String {
             bot,
             ring,
             max_wait_secs,
-        } => format!("bot={bot} ring={ring} max_wait_secs={max_wait_secs}"),
+            dial,
+        } => format!("bot={bot} ring={ring} max_wait_secs={max_wait_secs} dial={dial:?}"),
         Command::Hangup { cause } => format!("cause={cause:?}"),
         Command::StartTimer { timer, after_ms } => format!("timer={timer:?} after_ms={after_ms}"),
         Command::CancelTimer { timer } => format!("timer={timer:?}"),
@@ -11543,6 +11650,7 @@ pub(crate) mod tests {
 
     mod call_events;
     mod listener_join;
+    mod prepared_dial;
 
     /// The services an actor needs, with every one this PBX's placed calls do not touch answered by a fake
     /// that does nothing. For the tests of the code that places a call and then hands it to an actor
@@ -11614,6 +11722,7 @@ pub(crate) mod tests {
                 prepares: Mutex::new(Vec::new()),
                 briefs: Mutex::new(Vec::new()),
                 cancels: Mutex::new(Vec::new()),
+                dial_answers: Arc::new(Mutex::new(Vec::new())),
             }),
             live_calls: Arc::new(LiveCallRegistry::new(
                 siphon_pbx_core::instances::NodeId::default(),
@@ -12416,6 +12525,10 @@ pub(crate) mod tests {
         ready: Option<(u64, Option<&'static str>)>,
         /// The ready callback asks for the call to be recorded.
         ready_asks_to_record: bool,
+        /// The ready callback gives this number to dial instead of taking the call.
+        ready_dials: Option<&'static str>,
+        /// When the call refuses the number, the bot says it is ready after all, with nothing to dial.
+        ready_after_a_refused_number: bool,
         /// The caller hangs up this many milliseconds after the post was made.
         caller_hangs_up_after_ms: Option<u64>,
     }
@@ -12430,6 +12543,26 @@ pub(crate) mod tests {
         /// What the session each prepare opened says to the bot, read as the bot reads it.
         briefs: Mutex<Vec<SessionBrief>>,
         cancels: Mutex<Vec<CancelRequest>>,
+        /// What the call answered each number the bot gave, in order.
+        dial_answers: Arc<Mutex<Vec<DialAnswer>>>,
+    }
+
+    impl FakePreparation {
+        fn new(
+            sessions: Arc<VoiceSessions>,
+            script: PrepareScript,
+            inputs: mpsc::Sender<CallInput>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                sessions,
+                script,
+                inputs,
+                prepares: Mutex::new(Vec::new()),
+                briefs: Mutex::new(Vec::new()),
+                cancels: Mutex::new(Vec::new()),
+                dial_answers: Arc::new(Mutex::new(Vec::new())),
+            })
+        }
     }
 
     impl BotPreparation for FakePreparation {
@@ -12457,6 +12590,9 @@ pub(crate) mod tests {
                 }
                 if let Some((after_ms, connect)) = self.script.ready {
                     let record = self.script.ready_asks_to_record;
+                    let dial = self.script.ready_dials.map(str::to_owned);
+                    let then_ready = self.script.ready_after_a_refused_number;
+                    let answers = Arc::clone(&self.dial_answers);
                     let sessions = Arc::clone(&self.sessions);
                     let owner = SessionOwner {
                         tenant: request.tenant.clone(),
@@ -12465,7 +12601,33 @@ pub(crate) mod tests {
                     let token = request.session.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(after_ms)).await;
-                        let _ = sessions.ready(&token, &owner, connect.map(str::to_owned), record);
+                        let (reply, answer) = siphon_pbx_core::voice_sessions::DialReply::new();
+                        let dial = dial.map(|number| siphon_pbx_core::voice_sessions::DialAsked {
+                            number,
+                            reply,
+                        });
+                        let asked = dial.is_some();
+                        let _ = sessions.ready(
+                            &token,
+                            &owner,
+                            connect.map(str::to_owned),
+                            record,
+                            dial,
+                        );
+                        if !asked {
+                            return;
+                        }
+                        let Ok(answer) = answer.await else {
+                            return;
+                        };
+                        let refused = matches!(answer, DialAnswer::Refused { .. });
+                        answers
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(answer);
+                        if refused && then_ready {
+                            let _ = sessions.ready(&token, &owner, None, false, None);
+                        }
                     });
                 }
                 if let Some(after_ms) = self.script.caller_hangs_up_after_ms {
@@ -14377,6 +14539,10 @@ pub(crate) mod tests {
         forwardings: Vec<(&'static str, siphon_pbx_flow::directory::Forwarding)>,
         /// The trunks a forward to a number outside may leave through. Empty is an organisation with none.
         forwarding_trunks: Vec<&'static str>,
+        /// Trunks to another phone system, which take numbers shaped like extensions.
+        trunks_carrying_extensions: Vec<&'static str>,
+        /// The organisation has no dialling plan.
+        without_number_plan: bool,
         /// What the call came through Microsoft Teams as, when the resolution says it did.
         teams: Option<crate::control::TeamsCaller>,
         /// The number the lookup says it matched, as the real resolver reports it.
@@ -14463,6 +14629,8 @@ pub(crate) mod tests {
                 ims_lines: Vec::new(),
                 forwardings: Vec::new(),
                 forwarding_trunks: Vec::new(),
+                trunks_carrying_extensions: Vec::new(),
+                without_number_plan: false,
                 teams: None,
                 routed: None,
                 teams_lines: Vec::new(),
@@ -14629,11 +14797,36 @@ pub(crate) mod tests {
                 .fold(directory, |directory, extension| {
                     directory.with_reject_anonymous(*extension)
                 });
+            let directory = self
+                .trunks_carrying_extensions
+                .iter()
+                .fold(directory, |directory, trunk| {
+                    directory.with_trunk_carrying_extensions(*trunk)
+                });
+            let directory = if self.without_number_plan {
+                directory.without_number_plan()
+            } else {
+                directory
+            };
             self.outbound_caller_ids
                 .iter()
                 .fold(directory, |directory, (extension, number)| {
                     directory.with_extension_outbound_caller_id(*extension, *number)
                 })
+        }
+
+        /// `trunk` reaches another phone system, which takes numbers shaped like extensions. Every trunk is
+        /// then routed to a host of its own name, so a test can tell which trunk a call left through.
+        fn with_trunk_carrying_extensions(mut self, trunk: &'static str) -> Self {
+            self.trunks_carrying_extensions.push(trunk);
+            self.trunk_route = Some("sip:{trunk}.test:5060;transport=udp".to_owned());
+            self
+        }
+
+        /// The organisation has not set up a dialling plan.
+        fn without_a_number_plan(mut self) -> Self {
+            self.without_number_plan = true;
+            self
         }
 
         /// The organisation publishes this flow for the calls its own phones place, which is also what
@@ -15642,6 +15835,7 @@ pub(crate) mod tests {
                         trunks: vec![TrunkId::from("carrier")],
                         every_outbound_trunk: false,
                         whatsapp: None,
+                        to: None,
                         number,
                         caller_id,
                         ring_secs: 30,
@@ -15674,6 +15868,7 @@ pub(crate) mod tests {
                         trunks: vec![TrunkId::from("carrier")],
                         every_outbound_trunk: false,
                         whatsapp: None,
+                        to: None,
                         number: NumberForm::AsDialled,
                         caller_id: CallerId::Trunk,
                         ring_secs: 20,
@@ -20369,6 +20564,8 @@ pub(crate) mod tests {
         audited_originates: Vec<(TenantId, String, String)>,
         /// Every time a bot was told about the call before it was answered.
         prepares: Vec<PrepareRequest>,
+        /// What the call answered each number a preparing bot gave, in order.
+        dial_answers: Vec<DialAnswer>,
         /// What the session of each of those said to the bot, read as the bot reads it.
         prepared_briefs: Vec<SessionBrief>,
         /// Every time a bot was told the call is not coming.
@@ -20707,14 +20904,11 @@ pub(crate) mod tests {
             sessions: Arc::clone(&voice_sessions),
             briefs: Arc::clone(&consult_briefs),
         });
-        let preparation = Arc::new(FakePreparation {
-            sessions: Arc::clone(&voice_sessions),
-            script: plan.prepare.clone(),
-            inputs: sender.clone(),
-            prepares: Mutex::new(Vec::new()),
-            briefs: Mutex::new(Vec::new()),
-            cancels: Mutex::new(Vec::new()),
-        });
+        let preparation = FakePreparation::new(
+            Arc::clone(&voice_sessions),
+            plan.prepare.clone(),
+            sender.clone(),
+        );
         let pools = Arc::new(plan.pool_active.iter().fold(
             crate::fake_pools::FakePools::default(),
             |pools, (bot, count)| pools.with_active(bot, *count),
@@ -20890,6 +21084,11 @@ pub(crate) mod tests {
             audited_transfers,
             prepares: preparation
                 .prepares
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            dial_answers: preparation
+                .dial_answers
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
@@ -25681,6 +25880,7 @@ pub(crate) mod tests {
                         trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
                         every_outbound_trunk: false,
                         whatsapp: None,
+                        to: None,
                         number: NumberForm::AsDialled,
                         caller_id: CallerId::Trunk,
                         ring_secs: 20,
@@ -37300,6 +37500,7 @@ pub(crate) mod tests {
                         whatsapp: Some(siphon_pbx_flow::model::DialOutWhatsApp {
                             business_number: WHATSAPP_BUSINESS.to_owned(),
                         }),
+                        to: None,
                         number: NumberForm::E164,
                         caller_id: CallerId::Trunk,
                         ring_secs: 30,

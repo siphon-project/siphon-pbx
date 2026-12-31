@@ -397,6 +397,7 @@ mod tests {
             trunks: vec![TrunkId::from("main")],
             every_outbound_trunk: false,
             whatsapp: None,
+            to: None,
             number: NumberForm::AsDialled,
             caller_id,
             ring_secs: 30,
@@ -450,6 +451,7 @@ mod tests {
                         whatsapp: Some(siphon_pbx_flow::model::DialOutWhatsApp {
                             business_number: "+15550123".to_owned(),
                         }),
+                        to: None,
                         number: NumberForm::E164,
                         caller_id: CallerId::Trunk,
                         ring_secs: 30,

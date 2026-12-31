@@ -304,9 +304,9 @@ impl Build {
                     .edges
                     .iter()
                     .any(|edge| edge.from == node.id && edge.port == port);
-                // Optional, and left unconnected unless a test draws it: an unwired `ready_record` is how a
-                // flow written before it existed looks, and the call takes `ready`.
-                if port.as_str() == port::READY_RECORD {
+                // Optional, and left unconnected unless a test draws it: an unwired `ready_record` or
+                // dial port is how a flow written before they existed looks.
+                if [port::READY_RECORD, port::DIAL, port::DIAL_RECORD].contains(&port.as_str()) {
                     continue;
                 }
                 // The same for `queue_failover`: unwired, a bot's queued transfer whose wait ran out takes
@@ -4954,6 +4954,7 @@ fn dial_out_block() -> Block {
         trunks: vec![TrunkId::from("carrier")],
         every_outbound_trunk: false,
         whatsapp: None,
+        to: None,
         number: NumberForm::E164,
         caller_id: CallerId::Trunk,
         ring_secs: 30,
@@ -5016,6 +5017,7 @@ fn a_dial_out_whose_every_trunk_is_at_its_limit_leaves_by_no_route() {
                     trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
                     every_outbound_trunk: false,
                     whatsapp: None,
+                    to: None,
                     number: NumberForm::E164,
                     caller_id: CallerId::Trunk,
                     ring_secs: 30,
@@ -5451,6 +5453,7 @@ fn without_a_dialling_plan_a_dial_out_still_sends_a_number_the_trunk_takes_as_di
                 trunks: vec![TrunkId::from("carrier")],
                 every_outbound_trunk: false,
                 whatsapp: None,
+                to: None,
                 number: NumberForm::AsDialled,
                 caller_id: CallerId::Trunk,
                 ring_secs: 30,
@@ -5481,6 +5484,7 @@ fn delivered_and_sent_on(form: NumberForm) -> Simulation {
                 trunks: vec![TrunkId::from("carrier")],
                 every_outbound_trunk: false,
                 whatsapp: None,
+                to: None,
                 number: form,
                 caller_id: CallerId::Trunk,
                 ring_secs: 30,
@@ -7534,6 +7538,7 @@ fn a_block_that_needs_the_engines_audio_takes_it_back_from_the_bot_first() {
             trunks: vec![TrunkId::from("carrier")],
             every_outbound_trunk: false,
             whatsapp: None,
+            to: None,
             number: NumberForm::E164,
             caller_id: CallerId::Trunk,
             ring_secs: 30,
@@ -9742,6 +9747,7 @@ fn ready_asking_to_record(record: bool) -> Scenario {
     scenario.prepare = Some(PrepareAnswer::ReadyAfter {
         after_ms: 500,
         record,
+        dial: None,
     });
     scenario
 }
@@ -9810,6 +9816,7 @@ fn a_bot_that_is_ready_after_a_delay_holds_the_call_for_exactly_that_long() {
     scenario.prepare = Some(PrepareAnswer::ReadyAfter {
         after_ms: 9_999,
         record: false,
+        dial: None,
     });
     let simulation = run(prepare_only_flow(Some(ASSISTANT), 10), &scenario);
     assert_eq!(ended_at_node(&simulation), "end:prepare:ready");
@@ -9862,6 +9869,7 @@ fn an_answer_that_comes_after_the_wait_is_ignored() {
     scenario.prepare = Some(PrepareAnswer::ReadyAfter {
         after_ms: 10_001,
         record: false,
+        dial: None,
     });
     scenario.bot = Some(BotAnswer::Finishes { after_ms: 1_000 });
     let simulation = run(prepare_then_greet_then_bot(ASSISTANT, ASSISTANT), &scenario);
@@ -10084,7 +10092,13 @@ fn a_caller_who_hangs_up_while_the_bot_is_preparing_cancels_the_wait_and_release
     // ignored by a finished call.
     assert_eq!(feed(&mut executor, Event::TimerFired { timer }), Vec::new());
     assert_eq!(
-        feed(&mut executor, Event::VoiceBotReady { record: false }),
+        feed(
+            &mut executor,
+            Event::VoiceBotReady {
+                record: false,
+                dial: None
+            }
+        ),
         Vec::new()
     );
 }
@@ -10203,20 +10217,26 @@ fn a_prepare_block_naming_no_bot_is_refused_when_there_are_several_and_the_rule_
 }
 
 #[test]
-fn a_prepare_block_has_the_ports_ready_ready_record_and_unavailable_and_names_its_bot() {
+fn a_prepare_block_has_its_five_ports_and_names_its_bot() {
     let block = prepare_block(Some(ASSISTANT), 10);
     assert_eq!(
         block.ports(),
         vec![
             PortId::from(port::READY),
             PortId::from(port::READY_RECORD),
+            PortId::from(port::DIAL),
+            PortId::from(port::DIAL_RECORD),
             PortId::from(port::UNAVAILABLE)
         ]
     );
     assert_eq!(
         block.optional_ports(),
-        vec![PortId::from(port::READY_RECORD)],
-        "only ready_record may be left unconnected"
+        vec![
+            PortId::from(port::READY_RECORD),
+            PortId::from(port::DIAL),
+            PortId::from(port::DIAL_RECORD)
+        ],
+        "ready and unavailable have to be connected"
     );
     assert_eq!(block.kind(), BlockKind::PrepareVoiceBot);
     assert!(!block.kind().needs_the_engines_audio());
@@ -10267,6 +10287,7 @@ fn dial_out_as_dialled(trunks: &[&str]) -> Block {
         trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
         every_outbound_trunk: false,
         whatsapp: None,
+        to: None,
         number: NumberForm::AsDialled,
         caller_id: CallerId::Trunk,
         ring_secs: 30,
@@ -12545,6 +12566,7 @@ fn dial_out_every_outbound_trunk() -> Block {
         trunks: Vec::new(),
         every_outbound_trunk: true,
         whatsapp: None,
+        to: None,
         number: NumberForm::E164,
         caller_id: CallerId::Trunk,
         ring_secs: 30,
@@ -12621,6 +12643,7 @@ fn every_outbound_trunk_beside_a_list_is_refused_and_with_no_trunk_yet_only_warn
         trunks: vec![TrunkId::from("carrier")],
         every_outbound_trunk: true,
         whatsapp: None,
+        to: None,
         number: NumberForm::E164,
         caller_id: CallerId::Trunk,
         ring_secs: 30,
@@ -12824,6 +12847,7 @@ fn dial_out_to_whatsapp(business_number: &str) -> DialOut {
         whatsapp: Some(siphon_pbx_flow::model::DialOutWhatsApp {
             business_number: business_number.to_owned(),
         }),
+        to: None,
         number: NumberForm::E164,
         caller_id: CallerId::Trunk,
         ring_secs: 30,

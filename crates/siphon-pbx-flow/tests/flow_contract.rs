@@ -104,6 +104,10 @@ fn samples() -> Vec<Value> {
         // To a WhatsApp user, from a bound business number: no trunk, the number in E.164.
         json!({ "type": "dial_out", "trunks": [], "whatsapp": { "business_number": "+15550100123" },
                 "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),
+        // To the number a voice bot answered a Prepare bot block with, not the one dialled.
+        json!({ "type": "dial_out", "trunks": ["carrier"],
+                "to": { "from": "variable", "name": "prepared.number" },
+                "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),
         json!({ "type": "transcribe" }),
         json!({ "type": "transcribe", "summarise": true }),
         json!({ "type": "listen" }),
@@ -482,6 +486,9 @@ fn the_schema_holds_the_limits_the_validator_holds() {
         json!({ "type": "dial_out", "trunks": [], "whatsapp": {},
                 "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),
         json!({ "type": "dial_out", "trunks": [], "whatsapp": { "business_number": "+15550100123", "password": "x" },
+                "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),
+        // A number comes from a variable, never written into the block.
+        json!({ "type": "dial_out", "trunks": ["carrier"], "to": { "from": "static", "value": "+15550142" },
                 "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),
     ] {
         assert!(

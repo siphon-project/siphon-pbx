@@ -449,7 +449,7 @@
     },
     "PrepareVoiceBot": {
       "type": "object",
-      "description": "Tell a voice bot about the call while it is still ringing, so it is ready when the caller is put through to it, and carry on once it says it is. The call is not answered here: the caller hears ringing while the bot gets ready. A later voice block that names the same bot reuses what was prepared. Output ports: ready, ready_record (optional: the bot said it is ready and asked for the call to be recorded; when it is not connected the call takes ready), unavailable (the bot refused, could not be reached, or was not ready in time).",
+      "description": "Tell a voice bot about the call while it is still ringing, so it is ready when the caller is put through to it, and carry on once it says it is. The call is not answered here: the caller hears ringing while the bot gets ready. A later voice block that names the same bot reuses what was prepared. Output ports: ready, ready_record (optional: the bot said it is ready and asked for the call to be recorded; when it is not connected the call takes ready), dial (optional: the bot gave a number to dial instead of taking the call; it is in the variable prepared.number, for a dial out whose to names it), dial_record (optional: the same, and the bot asked for the call to be recorded; when it is not connected the call takes dial), unavailable (the bot refused, could not be reached, or was not ready in time).",
       "required": ["type"],
       "additionalProperties": false,
       "properties": {
@@ -613,6 +613,16 @@
           "additionalProperties": false,
           "properties": {
             "business_number": { "type": "string", "description": "The business number the call presents, E.164 with its +." }
+          }
+        },
+        "to": {
+          "type": "object",
+          "description": "Which number is dialled. Omitted, the number the caller dialled. The only other choice is {\"from\": \"variable\", \"name\": \"prepared.number\"}, the number a voice bot gave a prepare_voice_bot block, which has to leave by its dial or dial_record port. A number that is one of the organisation's own extensions rings that extension and needs no trunk (never with whatsapp).",
+          "required": ["from", "name"],
+          "additionalProperties": false,
+          "properties": {
+            "from": { "const": "variable" },
+            "name": { "const": "prepared.number" }
           }
         },
         "number": {

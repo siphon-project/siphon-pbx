@@ -338,6 +338,8 @@
         "ports": [
           "ready",
           "ready_record",
+          "dial",
+          "dial_record",
           "unavailable"
         ],
         "rule": "fixed"
@@ -424,6 +426,10 @@
     {
       "description": "The dialled number in E.164, once a Destination block has read it.",
       "name": "dialled.e164"
+    },
+    {
+      "description": "The number a voice bot gave a Prepare bot block to dial, instead of taking the call.",
+      "name": "prepared.number"
     }
   ]
 }

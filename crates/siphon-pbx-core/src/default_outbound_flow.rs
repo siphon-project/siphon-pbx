@@ -97,6 +97,7 @@ pub fn build(choice: &DefaultOutboundFlow) -> Flow {
                     trunks: Vec::new(),
                     every_outbound_trunk: true,
                     whatsapp: None,
+                    to: None,
                     number: choice.number.clone(),
                     caller_id: choice.caller_id.clone(),
                     ring_secs: RING_SECS,

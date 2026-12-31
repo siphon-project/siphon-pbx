@@ -30,6 +30,8 @@ pub mod port {
     pub const UNAVAILABLE: &str = "unavailable";
     pub const READY: &str = "ready";
     pub const READY_RECORD: &str = "ready_record";
+    pub const DIAL: &str = "dial";
+    pub const DIAL_RECORD: &str = "dial_record";
     pub const COMPLETED: &str = "completed";
     pub const FAILOVER: &str = "failover";
     /// A voice block's bot put the caller in a queue and the queue's wait ran out (or its failover fired). Optional:
@@ -431,7 +433,10 @@ impl Block {
             ],
             // A flow written before the bot could ask for a recording has no cable here, and a bot that
             // never asks never leaves by it: an unwired `ready_record` is the block's `ready`.
-            Self::PrepareVoiceBot(_) => vec![PortId::from(port::READY_RECORD)],
+            // The dial ports are the other kind: a bot that gives a number to a flow with neither is refused.
+            Self::PrepareVoiceBot(_) => [port::READY_RECORD, port::DIAL, port::DIAL_RECORD]
+                .map(PortId::from)
+                .to_vec(),
             _ => Vec::new(),
         }
     }
@@ -486,9 +491,13 @@ impl Block {
             ]),
             // `unavailable` covers all three ways a bot fails to get ready (it refused, it could not be
             // reached, the wait ran out): the flow's answer to each is the same, to carry on without it.
-            Self::PrepareVoiceBot(_) => {
-                fixed(&[port::READY, port::READY_RECORD, port::UNAVAILABLE])
-            }
+            Self::PrepareVoiceBot(_) => fixed(&[
+                port::READY,
+                port::READY_RECORD,
+                port::DIAL,
+                port::DIAL_RECORD,
+                port::UNAVAILABLE,
+            ]),
             // The declared options and nothing else. What makes this a menu rather than a bot is
             // that a call can only leave it by a port drawn here: the executor matches what the bot
             // reports against this list and sends anything else out of `no_match`, so an option the
@@ -913,8 +922,10 @@ pub mod variable {
     /// The dialled number in E.164, once a Destination block has read it. Empty when it does not
     /// normalise, and before the block has run.
     pub const DIALLED_E164: &str = "dialled.e164";
+    /// The number a voice bot gave a Prepare bot block to dial. Empty before then.
+    pub const PREPARED_NUMBER: &str = "prepared.number";
     /// Prefixes reserved for built-in variables.
-    pub const RESERVED_PREFIXES: [&str; 2] = ["caller.", "dialled."];
+    pub const RESERVED_PREFIXES: [&str; 3] = ["caller.", "dialled.", "prepared."];
 }
 
 /// Where a variable's value comes from.
@@ -1153,10 +1164,14 @@ pub struct VoiceBot {
 /// It never answers the call. On a call that is already answered it still prepares the bot, it just has
 /// no ringing to give the caller.
 ///
-/// **Three ways out.** `ready` is the bot saying it is ready. `ready_record` is the bot saying it is
+/// **Three ways out for a call the bot may take.** `ready` is the bot saying it is ready. `ready_record` is the bot saying it is
 /// ready *and* that the call is to be recorded (`{"record": true}` in its ready post), so a flow can
 /// route that call through a Record step. `ready_record` is optional: left unconnected, a bot that asks
 /// for a recording takes `ready`, which is what keeps every flow and bot written before it unchanged.
+///
+/// **And two for a call the bot does not take.** `dial` is the bot giving a number instead
+/// (`{"dial": "+15550142"}`), kept in `prepared.number` for a Dial out to place; `dial_record` is the same
+/// with a recording asked for, and falls back to `dial`. Both are optional. The bot is let go either way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrepareVoiceBot {
@@ -1318,12 +1333,36 @@ pub struct DialOut {
     /// block is one the route ignores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whatsapp: Option<DialOutWhatsApp>,
+    /// Which number is dialled. Absent, the number the caller dialled, as in every flow published before
+    /// this existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<DialTo>,
     /// The form the number goes out in, which is the carrier's choice rather than the caller's.
     pub number: NumberForm,
     /// What the far end is told the call is from.
     pub caller_id: CallerId,
     /// How long to ring before giving up on the far end.
     pub ring_secs: u16,
+}
+
+/// The number a dial out places instead of the one the caller dialled.
+///
+/// A number that is one of the organisation's own extensions rings that extension, as a bot's transfer to
+/// it does, and needs no trunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "from", rename_all = "snake_case")]
+pub enum DialTo {
+    /// The number in a call variable. Only `prepared.number`, the one a voice bot gave.
+    Variable { name: String },
+}
+
+impl DialTo {
+    /// The variable the number is read from.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Variable { name } => name,
+        }
+    }
 }
 
 /// Where a dial out to a WhatsApp user is placed from.

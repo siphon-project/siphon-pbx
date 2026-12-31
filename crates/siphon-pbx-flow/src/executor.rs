@@ -10,6 +10,8 @@
 //! Every path ends a call explicitly. A missing cable, a missing schedule or a runaway loop becomes a
 //! traced [`Outcome::FlowError`] and a hang-up, never a call left with nothing driving it.
 
+mod prepared_dial;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -24,13 +26,16 @@ use crate::ids::{
 };
 use crate::model::{
     Block, BlockKind, BotPool, CallHandlingChange, CalleeLanguage, CallerId, DivertReason,
-    DivertTarget, Flow, FlowDirection, IvrMenu, ListenChannels, ListenDirection, MailboxOwner,
-    OwnMailbox, PickUpFrom, RejectCause, RingStrategy, Ringing, ToggleSetting, ValueSource,
-    VoicemailTarget, port, variable,
+    DivertTarget, Flow, IvrMenu, ListenChannels, ListenDirection, MailboxOwner, OwnMailbox,
+    PickUpFrom, RejectCause, RingStrategy, Ringing, ToggleSetting, ValueSource, VoicemailTarget,
+    port, variable,
 };
 use crate::numbers::{self, NumberForm};
 use crate::queue::{FailoverReason, QueueAgent};
 use crate::schedule::ScheduleOutcome;
+
+pub use prepared_dial::DialPorts;
+use prepared_dial::ToDial;
 
 /// How many times one call may be forwarded on from an extension's own settings before the chain is cut.
 ///
@@ -620,6 +625,8 @@ pub enum Command {
         bot: VoiceBotId,
         ring: bool,
         max_wait_secs: u16,
+        /// Whether the bot may answer with a number for the flow to dial, which it is told at once.
+        dial: DialPorts,
     },
     /// The flow no longer wants the bot it prepared: tell the bot the call is not coming and close
     /// the session that was opened for it.
@@ -891,9 +898,11 @@ pub enum Event {
     },
     /// The voice bot a [`Command::PrepareVoiceBot`] named has said it is ready for the call. `record` is
     /// the bot asking for the call to be recorded: the block leaves by `ready_record` when that port is
-    /// connected and by `ready` otherwise.
+    /// connected and by `ready` otherwise. `dial` is a number the bot wants dialled instead of taking the
+    /// call: the block then leaves by `dial` or `dial_record`, and the bot is let go.
     VoiceBotReady {
         record: bool,
+        dial: Option<String>,
     },
     /// The voice bot a [`Command::PrepareVoiceBot`] named will not be ready: it refused, or it could
     /// not be reached. The block takes `unavailable`.
@@ -2484,8 +2493,29 @@ impl CallExecutor {
                     return;
                 }
                 Block::DialOut(block) => {
-                    let dialled = self.variable(variable::DIALLED_NUMBER).to_owned();
-                    let delivered = self.flow.direction() == Some(FlowDirection::Inbound);
+                    let ToDial {
+                        number: dialled,
+                        delivered,
+                        own_extension,
+                    } = match self.number_to_dial(block, directory) {
+                        Ok(to_dial) => to_dial,
+                        Err(reason) => {
+                            self.exit(&node.id, port::NO_ROUTE, reason, now, directory, out);
+                            return;
+                        }
+                    };
+                    if let Some(extension) = own_extension {
+                        // `ringing` stays as it was: publishing reads a dial out as ringing nobody's phone.
+                        self.ring_one_extension(
+                            node.id.clone(),
+                            &extension,
+                            block.ring_secs,
+                            now,
+                            directory,
+                            out,
+                        );
+                        return;
+                    }
                     if let Some(route) = &block.whatsapp {
                         match whatsapp_number_to_dial(&dialled, delivered, directory) {
                             Ok(number) => {
@@ -2818,6 +2848,9 @@ impl CallExecutor {
         directory: &dyn Directory,
         out: &mut Vec<Command>,
     ) {
+        let Some(port) = self.port_or_relay(node, port, &reason, now, out) else {
+            return;
+        };
         if let Some(next) = self.follow(node, port, reason, now, out) {
             self.run_from(next, now, directory, out);
         }
@@ -3166,7 +3199,14 @@ impl CallExecutor {
         out: &mut Vec<Command>,
     ) {
         match event {
-            Event::VoiceBotReady { record } => {
+            Event::VoiceBotReady {
+                record,
+                dial: Some(number),
+            } => {
+                out.push(Command::CancelTimer { timer });
+                self.dial_instead_of_the_bot(&node, &bot, (number, record), now, directory, out);
+            }
+            Event::VoiceBotReady { record, dial: None } => {
                 out.push(Command::CancelTimer { timer });
                 // `ready_record` is optional, so a bot that asks for a recording on a flow that never drew
                 // the port still takes the call, by `ready`, rather than failing it on a cable that was
@@ -4102,18 +4142,7 @@ impl CallExecutor {
         // Unconnected, this port relays the far end's answer instead of failing the call: a carrier's
         // refusal is final, so there is nothing for a flow to decide and nowhere else to send it.
         if self.flow.next(&node, &PortId::from(port)).is_none() {
-            self.record(
-                now,
-                Some(&node),
-                Step::Left {
-                    port: PortId::from(port),
-                    reason,
-                },
-            );
-            out.push(Command::Hangup {
-                cause: HangupCause::Relayed { code },
-            });
-            self.finish(Outcome::Relayed { number, code }, now);
+            self.relay(&node, port, reason, (number, code), now, out);
             return;
         }
         self.exit(&node, port, reason, now, directory, out);
@@ -4605,6 +4634,8 @@ impl CallExecutor {
         out: &mut Vec<Command>,
     ) {
         let wait_ms = u64::from(max_wait_secs) * 1000;
+        // A number an earlier bot gave is not this bot's answer.
+        self.variables.remove(variable::PREPARED_NUMBER);
         match Self::pool_in_effect(named, pool, directory) {
             (named, None) => {
                 // Resolved by the same function a voice block asks, so the two cannot disagree about which
@@ -4654,6 +4685,7 @@ impl CallExecutor {
             bot: bot.clone(),
             ring: !self.answered,
             max_wait_secs: u16::try_from(wait_ms.div_ceil(1000)).unwrap_or(u16::MAX),
+            dial: DialPorts::of(&self.flow, &node),
         });
         let timer = self.start_timer(wait_ms, out);
         self.phase = Phase::PreparingABot {

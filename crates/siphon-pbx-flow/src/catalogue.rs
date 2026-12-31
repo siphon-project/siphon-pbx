@@ -215,7 +215,13 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
             Family::VoiceAi,
             "Ring the caller while a voice bot gets ready, then carry on.",
             PortRule::Fixed {
-                ports: &[port::READY, port::READY_RECORD, port::UNAVAILABLE],
+                ports: &[
+                    port::READY,
+                    port::READY_RECORD,
+                    port::DIAL,
+                    port::DIAL_RECORD,
+                    port::UNAVAILABLE,
+                ],
             },
         ),
         BlockKind::VoiceMenu => (
@@ -355,7 +361,7 @@ pub struct CallVariable {
 
 /// The call's own variables, in the order the editor lists them. The flow contract test fails when
 /// [`variable`] declares one this does not list.
-pub const CALL_VARIABLES: [CallVariable; 7] = [
+pub const CALL_VARIABLES: [CallVariable; 8] = [
     CallVariable {
         name: variable::CALLER_NUMBER,
         description: "The caller's number in E.164 (+ and the country code) where it reads as one, otherwise as delivered.",
@@ -383,5 +389,9 @@ pub const CALL_VARIABLES: [CallVariable; 7] = [
     CallVariable {
         name: variable::DIALLED_E164,
         description: "The dialled number in E.164, once a Destination block has read it.",
+    },
+    CallVariable {
+        name: variable::PREPARED_NUMBER,
+        description: "The number a voice bot gave a Prepare bot block to dial, instead of taking the call.",
     },
 ];

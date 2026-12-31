@@ -125,7 +125,7 @@ export function TransferDestinationsCard() {
               disabled={!permitted}
               onChange={(event) => setAnyNumber(event.target.checked)}
             />
-            Let the bot send a caller to any number, through this organisation's outbound flow
+            Let the bot send a caller to any number: a transfer through this organisation's outbound flow, or a number for a Prepare bot block's dial output
           </label>
           <Field
             label="On hold during a warm transfer"

@@ -42,7 +42,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
-use siphon_pbx_flow::executor::TransferVerdict;
+use siphon_pbx_flow::executor::{DialPorts, TransferVerdict};
 use siphon_pbx_flow::ids::TransferDestinationName;
 
 use crate::call_context::CallContext;
@@ -251,10 +251,12 @@ pub enum VoiceReport {
     /// instance that is to take the media connection when it has one. Only ever made by
     /// [`VoiceSessions::ready`], which has checked the session is one being prepared and the address is
     /// one the bot may name; never one a bot can send as a report. `record` is the bot asking for the call
-    /// to be recorded, which the Prepare bot block turns into its `ready_record` exit.
+    /// to be recorded, which the Prepare bot block turns into its `ready_record` exit. `dial` is a number the
+    /// bot wants the flow to dial instead of taking the call, already checked by the route.
     Ready {
         connect: Option<String>,
         record: bool,
+        dial: Option<DialAsked>,
     },
     /// A listener asks for a bot to be brought into the call, and is waiting on the answer. Only a listener's
     /// session takes it, and a listener's session takes nothing else: the one thing a bystander may ask.
@@ -383,6 +385,28 @@ pub type TransferStateReply = Reply<Option<TransferStatus>>;
 
 /// Where a bot's request for a new call is answered.
 pub type OriginateReply = Reply<OriginateAnswer>;
+
+/// Where the call's actor answers a number a bot gave a Prepare bot block to dial.
+pub type DialReply = Reply<DialAnswer>;
+
+/// A number a bot gave a Prepare bot block to dial instead of taking the call, and where the call's actor
+/// says whether it may be. Already checked by the route against the organisation's settings; the actor puts
+/// it to the organisation's outbound flow, as a bot's transfer to a number is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialAsked {
+    pub number: String,
+    pub reply: DialReply,
+}
+
+/// What the call's actor says about a number a bot gave to dial.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialAnswer {
+    /// The flow dials it.
+    Accepted,
+    /// Not dialled, and the block still waits, so the bot may post again. `code` is the machine-readable
+    /// reason, `message` the words, this side's own and never the bot's.
+    Refused { code: &'static str, message: String },
+}
 
 impl<Answer> Reply<Answer> {
     /// A reply, and the receiver the waiting request reads its answer from.
@@ -514,8 +538,9 @@ struct Session {
 enum Phase {
     /// Serving a conversation, or about to: the only phase every session had before preparing existed.
     Live,
-    /// Told about a call that is not handed over yet. `ready` is whether the bot has said it is.
-    Preparing { ready: bool },
+    /// Told about a call that is not handed over yet. `ready` is whether the bot has said it is, and `dial`
+    /// where the flow would send a number it gives instead.
+    Preparing { ready: bool, dial: DialPorts },
     /// The call the bot served was transferred and is still up, now carrying the bot's recording. The
     /// session answers the one thing a bot may still ask of that call, to stop its recording, and is the
     /// bare miss everything else is. See [`VoiceSessions::restrict_to_stop`].
@@ -540,6 +565,9 @@ pub enum Readied {
     First,
     /// The bot had already said it, so nothing was sent a second time.
     Again,
+    /// The bot gave a number to dial: the call's actor has been asked, and answers on the number's
+    /// [`DialReply`]. Not yet ready: a refused number leaves the block waiting, and the bot may post again.
+    Asked,
 }
 
 /// Why a report was not delivered.
@@ -649,14 +677,16 @@ impl VoiceSessions {
     }
 
     /// Open a session for a call that is still ringing: the bot may read its brief and say it is ready, and
-    /// the voice block that takes the call fills it in with [`Self::go_live`].
+    /// the voice block that takes the call fills it in with [`Self::go_live`]. `dial` is which of the block's
+    /// dial ports the flow connected, so a bot naming a number the flow cannot use is told at once.
     pub fn open_preparing(
         &self,
         token: SessionToken,
         owner: &SessionOwner,
         brief: SessionBrief,
+        dial: DialPorts,
     ) -> tokio::sync::mpsc::Receiver<VoiceReport> {
-        self.insert(token, owner, brief, Phase::Preparing { ready: false })
+        self.insert(token, owner, brief, Phase::Preparing { ready: false, dial })
     }
 
     fn insert(
@@ -694,10 +724,24 @@ impl VoiceSessions {
             .is_some_and(|session| matches!(session.phase, Phase::Preparing { .. }))
     }
 
+    /// The dial ports of the block that is preparing `token`'s session; `None` when it is not being prepared.
+    pub fn dial_ports(&self, token: &SessionToken) -> Option<DialPorts> {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match sessions.get(token)?.phase {
+            Phase::Preparing { dial, .. } => Some(dial),
+            Phase::Live | Phase::StopOnly | Phase::ReadOnly => None,
+        }
+    }
+
     /// A bot says it is ready for the call a preparing session names, asking for the call to be recorded
     /// when `record` is set. `connect` is the address of the
     /// instance that is to take the media connection, **already checked by the caller**: this registry does
-    /// not know the bot's instance domain or the deployment's networks, and so cannot check it.
+    /// not know the bot's instance domain or the deployment's networks, and so cannot check it. `dial` is a
+    /// number for the flow to dial instead of handing the bot the call, checked by the caller likewise and then put
+    /// to the call's actor, which answers on its reply.
     ///
     /// Answered as an unknown token when the session is not being prepared (a live one, or one already
     /// released), so a late callback after the call moved on is a miss like any other. The first call tells
@@ -709,6 +753,7 @@ impl VoiceSessions {
         owner: &SessionOwner,
         connect: Option<String>,
         record: bool,
+        dial: Option<DialAsked>,
     ) -> Result<Readied, ReportError> {
         let mut sessions = self
             .sessions
@@ -722,17 +767,28 @@ impl VoiceSessions {
             Phase::Live | Phase::StopOnly | Phase::ReadOnly => {
                 return Err(ReportError::NoSuchSession);
             }
-            Phase::Preparing { ready: true } => return Ok(Readied::Again),
-            Phase::Preparing { ready: false } => {}
+            Phase::Preparing { ready: true, .. } => return Ok(Readied::Again),
+            Phase::Preparing { ready: false, .. } => {}
         }
         // Never blocking while the lock is held, as `report` does not. Marked only once the call's actor
         // has been told, so a callback that could not be delivered can be retried within the wait rather
-        // than being the one that was swallowed.
+        // than being the one that was swallowed. A number to dial is not marked at all: the actor may refuse
+        // it, and the block then still waits for the bot's next word.
+        let asked = dial.is_some();
         session
             .reports
-            .try_send(VoiceReport::Ready { connect, record })
+            .try_send(VoiceReport::Ready {
+                connect,
+                record,
+                dial,
+            })
             .map_err(|_| ReportError::NotWaiting)?;
-        session.phase = Phase::Preparing { ready: true };
+        if asked {
+            return Ok(Readied::Asked);
+        }
+        if let Phase::Preparing { ready, .. } = &mut session.phase {
+            *ready = true;
+        }
         Ok(Readied::First)
     }
 
@@ -1258,7 +1314,7 @@ mod tests {
         let me = owner(&office, &assistant);
         // Still being prepared: no block has the call, so there is nothing it may transfer to yet.
         let preparing = SessionToken::new("prepared");
-        let _held = sessions.open_preparing(preparing.clone(), &me, brief());
+        let _held = sessions.open_preparing(preparing.clone(), &me, brief(), DialPorts::default());
         assert_eq!(
             sessions.destination_scope(&preparing, &me),
             Err(ReportError::NotWaiting)
@@ -1800,7 +1856,12 @@ mod tests {
     ) -> tokio::sync::mpsc::Receiver<VoiceReport> {
         let (office, _) = tenants();
         let (assistant, _, _) = bots();
-        sessions.open_preparing(token.clone(), &owner(&office, &assistant), brief())
+        sessions.open_preparing(
+            token.clone(),
+            &owner(&office, &assistant),
+            brief(),
+            DialPorts::default(),
+        )
     }
 
     #[tokio::test]
@@ -1816,6 +1877,7 @@ mod tests {
             &owner(&office, &assistant),
             Some("wss://a.bots.example.com/stream".to_owned()),
             false,
+            None,
         );
         assert_eq!(first, Ok(Readied::First));
         assert_eq!(
@@ -1823,10 +1885,11 @@ mod tests {
             Some(VoiceReport::Ready {
                 connect: Some("wss://a.bots.example.com/stream".to_owned()),
                 record: false,
+                dial: None
             })
         );
         // The control, in the same test: a repeat is accepted and says nothing more to the call.
-        let again = sessions.ready(&token, &owner(&office, &assistant), None, false);
+        let again = sessions.ready(&token, &owner(&office, &assistant), None, false, None);
         assert_eq!(again, Ok(Readied::Again));
         assert!(reports.try_recv().is_err(), "a second event was sent");
     }
@@ -1876,7 +1939,7 @@ mod tests {
             Err(ReportError::NoSuchSession)
         );
         assert_eq!(
-            sessions.ready(&token, &who, None, false),
+            sessions.ready(&token, &who, None, false, None),
             Err(ReportError::NoSuchSession)
         );
         // Another bot's secret is still not this one's.
@@ -1969,7 +2032,7 @@ mod tests {
             Err(ReportError::NoSuchSession)
         );
         assert_eq!(
-            sessions.ready(&failed_over, &who, None, false),
+            sessions.ready(&failed_over, &who, None, false, None),
             Err(ReportError::NoSuchSession)
         );
         assert!(failed_reports.try_recv().is_err());
@@ -2015,16 +2078,88 @@ mod tests {
         let token = SessionToken::new("abc123");
         let mut reports = preparing(&sessions, &token);
         assert_eq!(
-            sessions.ready(&token, &owner(&office, &assistant), None, true),
+            sessions.ready(&token, &owner(&office, &assistant), None, true, None),
             Ok(Readied::First)
         );
         assert_eq!(
             reports.recv().await,
             Some(VoiceReport::Ready {
                 connect: None,
-                record: true
+                record: true,
+                dial: None
             })
         );
+    }
+
+    /// A number reaches the call as it was given, with the reply the call's actor answers on, and leaves the
+    /// session waiting: the actor may refuse it, after which the bot may post again. The ports it could leave
+    /// by are only there to be asked about while the call is being prepared.
+    #[tokio::test]
+    async fn a_ready_callback_carries_a_number_to_dial_and_leaves_the_session_waiting() {
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        let (assistant, _, _) = bots();
+        let me = owner(&office, &assistant);
+        let ports = DialPorts {
+            dial: true,
+            dial_record: false,
+        };
+        let token = SessionToken::new("abc123");
+        let mut reports = sessions.open_preparing(token.clone(), &me, brief(), ports);
+        assert_eq!(sessions.dial_ports(&token), Some(ports));
+        let (reply, answered) = DialReply::new();
+        let asked = DialAsked {
+            number: "+15550142".to_owned(),
+            reply,
+        };
+        assert_eq!(
+            sessions.ready(&token, &me, None, false, Some(asked.clone())),
+            Ok(Readied::Asked)
+        );
+        let Some(VoiceReport::Ready {
+            connect: None,
+            record: false,
+            dial: Some(delivered),
+        }) = reports.recv().await
+        else {
+            panic!("the number did not reach the call");
+        };
+        assert_eq!(
+            delivered, asked,
+            "the number and its reply reach the call as given"
+        );
+        delivered.reply.answer(DialAnswer::Refused {
+            code: "outbound_flow_refuses",
+            message: "not placed".to_owned(),
+        });
+        assert!(matches!(
+            answered.await,
+            Ok(DialAnswer::Refused {
+                code: "outbound_flow_refuses",
+                ..
+            })
+        ));
+
+        // Still waiting: the bot's next word reaches the call, and a plain ready is the one that marks it.
+        assert_eq!(
+            sessions.ready(&token, &me, None, false, None),
+            Ok(Readied::First)
+        );
+        assert!(matches!(
+            reports.recv().await,
+            Some(VoiceReport::Ready { dial: None, .. })
+        ));
+        assert_eq!(
+            sessions.ready(&token, &me, None, false, None),
+            Ok(Readied::Again)
+        );
+        assert!(reports.try_recv().is_err(), "a second event was sent");
+
+        let live = SessionToken::new("live");
+        let _live = sessions.open(live.clone(), &me, brief());
+        assert_eq!(sessions.dial_ports(&live), None);
+        sessions.close(&token);
+        assert_eq!(sessions.dial_ports(&token), None);
     }
 
     #[tokio::test]
@@ -2036,7 +2171,7 @@ mod tests {
         let _reports = preparing(&sessions, &token);
         // The control: the bot it was minted for is taken.
         assert_eq!(
-            sessions.ready(&token, &owner(&office, &after_hours), None, false),
+            sessions.ready(&token, &owner(&office, &after_hours), None, false, None),
             Err(ReportError::WrongBot)
         );
         assert_eq!(
@@ -2044,19 +2179,20 @@ mod tests {
                 &SessionToken::new("nothing"),
                 &owner(&office, &assistant),
                 None,
-                false
+                false,
+                None
             ),
             Err(ReportError::NoSuchSession)
         );
         let live = SessionToken::new("live");
         let _live = sessions.open(live.clone(), &owner(&office, &assistant), brief());
         assert_eq!(
-            sessions.ready(&live, &owner(&office, &assistant), None, false),
+            sessions.ready(&live, &owner(&office, &assistant), None, false, None),
             Err(ReportError::NoSuchSession),
             "a session already serving a conversation is not one being prepared"
         );
         assert_eq!(
-            sessions.ready(&token, &owner(&office, &assistant), None, false),
+            sessions.ready(&token, &owner(&office, &assistant), None, false, None),
             Ok(Readied::First)
         );
     }
@@ -2107,7 +2243,7 @@ mod tests {
         sessions.close(&token);
         assert!(sessions.brief(&token, &who).is_err());
         assert_eq!(
-            sessions.ready(&token, &who, None, false),
+            sessions.ready(&token, &who, None, false, None),
             Err(ReportError::NoSuchSession)
         );
         assert_eq!(sessions.live(), 0);

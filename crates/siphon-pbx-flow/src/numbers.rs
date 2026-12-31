@@ -321,6 +321,28 @@ pub fn national_form(plan: &NumberPlan, e164: &str) -> Option<String> {
     (!national.is_empty()).then(|| format!("{}{national}", plan.national_prefix))
 }
 
+impl NumberPlan {
+    /// Whether `number` could reach the emergency services: as a phone of the organisation dials them, or the
+    /// short number written nationally or internationally, with or without the country code.
+    pub fn is_an_emergency_number(&self, number: &str) -> bool {
+        let read = read(self, number);
+        if read.destination == Destination::Emergency {
+            return true;
+        }
+        let international = number
+            .strip_prefix('+')
+            .or_else(|| number.strip_prefix(self.international_prefix.as_str()));
+        // Bare digits are only ever compared as dialled, above: an extension may end in the same ones.
+        let at_home = international
+            .or_else(|| read.e164.as_deref()?.strip_prefix('+'))
+            .and_then(|digits| digits.strip_prefix(self.country_code.as_str()));
+        self.emergency_numbers.iter().any(|known| {
+            let known = Some(known.as_str());
+            known == international || known == at_home
+        })
+    }
+}
+
 /// Why a number could not be written in the form a trunk asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unwritable {

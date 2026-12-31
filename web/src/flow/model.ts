@@ -238,6 +238,8 @@ export type Block =
       every_outbound_trunk?: boolean;
       // Set: the call goes to a WhatsApp user from this business number, through no trunk.
       whatsapp?: { business_number: string };
+      // Set: the number a voice bot gave a Prepare bot block, instead of the one that was dialled.
+      to?: DialTo;
       number: NumberForm;
       caller_id: CallerId;
       ring_secs: number;
@@ -256,6 +258,12 @@ export type Block =
   | { type: "voicemail"; mailbox: MailboxTarget }
   | { type: "reject"; cause: RejectCause }
   | { type: "hang_up" };
+
+/** Whom a Dial out calls, when it is not the number that was dialled. */
+export type DialTo = { from: "variable"; name: string };
+
+/** The variable that holds the number a voice bot gave a Prepare bot block. */
+export const PREPARED_NUMBER = "prepared.number";
 
 /**
  * Which language the party who answers speaks: whoever answers the ring, from their own spoken language
@@ -317,9 +325,10 @@ export function ports(block: Block): string[] {
     case "voice_bot":
       return ["completed", "unavailable", "transferred", "queue_failover"];
     // `ready_record` is optional on the server: a bot that asks for a recording takes `ready` when it has no
-    // cable, so a flow drawn before the port existed still publishes.
+    // cable, so a flow drawn before the port existed still publishes. So are `dial` and `dial_record`: a bot
+    // that gives a number the flow has no cable for is refused it and still has the call.
     case "prepare_voice_bot":
-      return ["ready", "ready_record", "unavailable"];
+      return ["ready", "ready_record", "dial", "dial_record", "unavailable"];
     // The declared options and nothing else. What makes this a menu rather than a conversation is that a
     // call can only leave it by a port drawn here: the PBX checks what the bot reports against this list
     // and sends anything else out of no_match.

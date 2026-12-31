@@ -346,6 +346,8 @@
     "ports": [
       "ready",
       "ready_record",
+      "dial",
+      "dial_record",
       "unavailable"
     ]
   },
@@ -358,6 +360,8 @@
     "ports": [
       "ready",
       "ready_record",
+      "dial",
+      "dial_record",
       "unavailable"
     ]
   },

@@ -284,12 +284,18 @@ describe("a prepare bot block", () => {
     expect(form).toContain("Wait for the bot");
   });
 
-  it("draws three outputs, the middle one for a bot that asks for the call to be recorded", () => {
-    expect(ports(prepare(ASSISTANT.id))).toEqual(["ready", "ready_record", "unavailable"]);
+  it("draws an output for a ready bot, one for a bot that gives a number, and each with a recording", () => {
+    expect(ports(prepare(ASSISTANT.id))).toEqual(["ready", "ready_record", "dial", "dial_record", "unavailable"]);
   });
 
   it("says what the ready and record output is for, beside the wait", () => {
     expect(inspector(prepare(null), [ASSISTANT])).toContain("asks for the call to be recorded");
+  });
+
+  it("says what the dial outputs are for and which setting they need", () => {
+    const form = inspector(prepare(null), [ASSISTANT]);
+    expect(form).toContain("gives a number instead of taking the call");
+    expect(form).toContain("must let the bot send a caller to any number");
   });
 
   it("is titled with the bot it names and summarised by how long it waits", () => {

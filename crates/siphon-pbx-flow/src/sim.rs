@@ -311,6 +311,10 @@ pub enum PrepareAnswer {
         /// The bot asks for the call to be recorded in its ready post.
         #[serde(default)]
         record: bool,
+        /// The bot gives a number to dial instead of taking the call. Taken as given: a live call's bot is
+        /// first refused a number that may not be dialled.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dial: Option<String>,
     },
     /// Will not take the call, or could not be reached, with the reason the flow shows.
     Refuses {
@@ -1106,16 +1110,29 @@ impl<'scenario> World<'scenario> {
                         self.schedule(
                             now,
                             Pending::PrepareSettled {
-                                event: Event::VoiceBotReady { record: false },
+                                event: Event::VoiceBotReady {
+                                    record: false,
+                                    dial: None,
+                                },
                             },
                         );
                     }
-                    Some(PrepareAnswer::ReadyAfter { after_ms, record }) => {
-                        self.taken_by(now, bot);
+                    Some(PrepareAnswer::ReadyAfter {
+                        after_ms,
+                        record,
+                        dial,
+                    }) => {
+                        // A bot that gives a number does not take the call.
+                        if dial.is_none() {
+                            self.taken_by(now, bot);
+                        }
                         self.schedule(
                             offset(now, *after_ms)?,
                             Pending::PrepareSettled {
-                                event: Event::VoiceBotReady { record: *record },
+                                event: Event::VoiceBotReady {
+                                    record: *record,
+                                    dial: dial.clone(),
+                                },
                             },
                         );
                     }

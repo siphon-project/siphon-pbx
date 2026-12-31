@@ -1765,6 +1765,8 @@ answer "what happens if" questions exactly.
   be reached or is not ready within the block's wait (1 to 60 s), and a later voice block naming the same bot
   reuses what was prepared. A third exit, `ready_record`, is for a bot that says it is ready **and** asks for the
   call to be recorded (`{"record": true}` in its ready post); it is optional, and unconnected it is `ready`.
+  `dial` and `dial_record`, both optional, are for a bot that gives a number instead of taking the call
+  (`{"dial": "+15550142"}`), which a Dial out calls while the caller still hears ringing.
   See Preparing a bot before the call is answered.
 - **A spoken menu is policed by the PBX, not by the prompt.** The block declares its options, one output
   port each; the bot is told what they are, and when it answers, the answer is checked against the ports
@@ -3709,7 +3711,8 @@ opens its model session. What happens, in order, on a live call:
    `404` an unreadable body is. A `connect` must
    read as a bot address, pass the usual transport rule, and be a name under the bot's `instance_domain` or an IP
    address inside its `instance_network` (a bot with neither may name none), else `422` with a short reason and the bot may retry within the wait. `204` tells
-   the call once; a repeat is `204` and tells it nothing.
+   the call once; a repeat is `204` and tells it nothing. A `dial` is a number for the flow to call instead: see
+   A bot that gives a number instead of taking the call.
 5. **The Voice bot block takes the call.** Naming the same bot, it reuses the session: same token, now complete
    (instructions, options, deadline, destinations), and the media engine dials `connect` when the bot gave one,
    else the configured address, with `?call={call_id}&session=<token>` either way. A load balancer can hash on
@@ -3719,6 +3722,59 @@ opens its model session. What happens, in order, on a live call:
    `{"event":"cancelled","session":"<token>","call_id":"<Call-ID>"}` to the same address (one try, 3 s, logged on
    failure). A bot whose prepare post failed is not sent one. A session the Voice bot block took is the live one
    and is never cancelled.
+
+#### A bot that gives a number instead of taking the call
+
+A bot often knows while the phone still rings that a call is for a person. `{"dial":"+15550142"}` in its ready
+post says so, and the flow places the call: the caller is not answered until that person answers, and the bot
+is not on the call at all. It is sent the `cancelled` of step 6, its session closes, and a pool frees its place
+and does not count it as having taken the call.
+
+| The ready post | The ports the flow connected | The block leaves by |
+|---|---|---|
+| no `dial` | any | `ready` or `ready_record`, as above |
+| `dial` | `dial` | `dial` |
+| `dial` and `record` | `dial_record` | `dial_record` |
+| `dial` and `record` | `dial` only | `dial`, with a note in the call's trace |
+| `dial` | neither, or only `dial_record` with no `record` | nothing: `422 dial_not_connected` |
+
+The number is in the variable `prepared.number`, and a Dial out calls it when its `to` is
+`{"from":"variable","name":"prepared.number"}`, the one variable `to` takes. Without `to` a Dial out calls the
+number the caller dialled, as it always did. A Prepare bot block that runs again clears the variable, and a Dial
+out that finds it empty leaves by `no_route`. The `prepared.` names are the engine's: a flow that sets a variable
+of its own by such a name must rename it before it can be published again.
+
+**What a number is refused for**, each `422 {"reason","message"}` with nothing dialled, so the bot may post
+again within the wait, with another number or with a plain ready: `any_number_not_allowed` (the organisation's
+setting for a bot's transfer to any number, or the operator's over it), `not_a_number` (digits with an optional
+leading `+`), `emergency_number`, `dial_not_connected`, `dial_beside_connect` (a bot that is not taking the call
+has no media connection to steer), and, from the call itself, `outbound_flow_refuses` and `no_outbound_flow`.
+Settings that cannot be read are the bare `404` and an error in the log.
+
+**The outbound flow is asked, as for a bot's transfer.** What a bot names is whatever a language model made of a
+stranger's words, so a number the dialling plan does not read as an extension must be one its outbound flow
+places (a number it reads as one, the organisation's own or a linked phone system's, goes only to an extension or
+over a trunk that carries extensions, never to a carrier, so it is not asked): the call runs the flow for it exactly as for a bot's transfer to a number, and a flow that hangs up on it,
+plays to the caller first or does anything but reach a Dial out refuses it (`outbound_flow_refuses`), as does an
+organisation with no outbound flow (`no_outbound_flow`). So the outbound flow's rules (premium or international
+numbers, whatever its author refuses) hold for this number as for a phone. The call then still leaves by the
+inbound flow's own Dial out and its trunks. The emergency numbers of the dialling plan are refused whatever the
+outbound flow says, before the call is asked and by the call again, as for a call a bot places. One of the
+organisation's own extensions is not put to the outbound flow, since it is rung with no trunk. The ready post is
+answered once the call has decided; a call that ended or left the block before that is the bare `404`.
+
+**Which number it is** is read as a person in the organisation would dial it, as a transfer's is, and not as a
+carrier delivers one: `0` and the national number is national.
+
+| The number is | What the Dial out does |
+|---|---|
+| exactly one of the organisation's own extensions | rings that extension, with no trunk: its do not disturb, forwards and refusal of anonymous callers apply |
+| shaped like an extension, but not one here | goes out only over a trunk that carries extensions; `no_route` when the block has none |
+| anything else | goes out over the block's trunks |
+
+A Dial out to a WhatsApp user never rings an extension. A phone that cannot be reached is the Dial out's
+`no_route`, and busy or unanswered are its own ports. A Voicemail block after it names its mailbox: "the ringing
+extension's own" still means the phone a ring block rang before.
 
 **A restart.** The session lives in memory. siphon-sip hands a call a restarted PBX no longer holds back as
 reattached, and that call is refused `500` rather than left ringing; while the PBX is up the block's own timer

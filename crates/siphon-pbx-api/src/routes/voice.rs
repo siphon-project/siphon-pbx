@@ -837,7 +837,7 @@ pub(super) struct Authorised {
     pub(super) owner: SessionOwner,
     /// Whether this session's bot is one this deployment runs, and so is to be given what it needs to run
     /// the conversation. Never inferred from the credential presented: read from the bot.
-    is_the_runtime: bool,
+    pub(super) is_the_runtime: bool,
 }
 
 pub(super) async fn authorised(
@@ -1025,87 +1025,6 @@ pub async fn report(
                 bot = %owner.bot,
                 %error,
                 "a voice bot's report was not delivered"
-            );
-            nothing()
-        }
-    }
-}
-
-/// What a bot says when it is ready for a call it was told about before the call was answered.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReadyBody {
-    /// The instance that is to take the media connection, when the bot sits behind a load balancer and
-    /// wants this call to reach the instance that was prepared. A `ws://` or `wss://` address.
-    #[serde(default)]
-    connect: Option<String>,
-    /// The bot asks for the call to be recorded. Absent or `false` asks for nothing, so a bot written before
-    /// this existed is unchanged; the Prepare bot block leaves by `ready_record` for `true` when the flow
-    /// connected that port, and by `ready` otherwise.
-    #[serde(default)]
-    record: bool,
-}
-
-/// A bot says it is ready for the call a Prepare bot block told it about.
-///
-/// Authenticated as a report is, and answered as one is: the same bare `404` for an unknown token, another
-/// bot's, a wrong or missing secret, a call that is not being prepared (one already handed to a voice
-/// block, or released) and a body that cannot be read. Past that the bot has proved the session, so a
-/// refused `connect` is told why, `422`, and the bot may retry within the wait.
-///
-/// `connect` is the address of the instance that is to take the media connection. It must read as a bot
-/// address, pass the same transport rule every bot address does (`wss://`, or `ws://` to loopback or a
-/// private network the operator named), and be a name **under the bot's own instance domain** or an IP
-/// address **inside the bot's own instance network**: the bot may steer a call among its own instances and
-/// nowhere else. A bot with neither may name none.
-/// Said twice, the second is accepted and tells the call nothing more.
-pub async fn ready(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(token): Path<String>,
-    body: Bytes,
-) -> Response {
-    let token = SessionToken::new(token);
-    if let Some(answer) =
-        answered_elsewhere(&state, &headers, &token, SessionRoute::Ready, &body).await
-    {
-        return answer;
-    }
-    let Some(authorised) = authorised(&state, &headers, &token).await else {
-        return nothing();
-    };
-    let owner = authorised.owner;
-    // A hosted bot is told everything when the media connection opens and has no prepare step, so it has
-    // nothing to say here.
-    if authorised.is_the_runtime || !state.voice_sessions.is_preparing(&token) {
-        return nothing();
-    }
-    let said = if body.iter().all(u8::is_ascii_whitespace) {
-        ReadyBody::default()
-    } else {
-        match serde_json::from_slice::<ReadyBody>(&body) {
-            Ok(said) => said,
-            Err(_) => return nothing(),
-        }
-    };
-    let connect = match said.connect.as_deref().map(str::trim) {
-        None | Some("") => None,
-        Some(address) => match checked_connect(&state, &owner, address).await {
-            Ok(address) => Some(address),
-            Err(answer) => return *answer,
-        },
-    };
-    match state
-        .voice_sessions
-        .ready(&token, &owner, connect, said.record)
-    {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => {
-            tracing::debug!(
-                organisation = %owner.tenant,
-                bot = %owner.bot,
-                %error,
-                "a voice bot's ready callback was not delivered"
             );
             nothing()
         }

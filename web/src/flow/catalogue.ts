@@ -84,6 +84,10 @@ export const CALL_VARIABLES: CallVariable[] = [
   { name: "dialled.number", description: "The number the caller dialled." },
   { name: "dialled.destination", description: "Where the dialled number goes, once a Destination block has read it." },
   { name: "dialled.e164", description: "The dialled number in E.164, once a Destination block has read it." },
+  {
+    name: "prepared.number",
+    description: "The number a voice bot gave a Prepare bot block to dial, instead of taking the call.",
+  },
 ];
 
 export function blockInfo(type: BlockType): BlockInfo {

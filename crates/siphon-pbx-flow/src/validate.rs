@@ -4,6 +4,8 @@
 //! flow with any [`Severity::Error`] cannot be published or executed. Drafts may be saved with
 //! errors; that is what drafts are for.
 
+mod dial_to;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
@@ -93,6 +95,10 @@ pub enum IssueCode {
     NoEntry,
     MultipleEntries,
     EntryHasInput,
+    /// A dial out told to place a number from a variable other than the one a voice bot's number is in.
+    DialToAnotherVariable,
+    /// A dial out places the number a voice bot gave, and no bot of the flow can give one.
+    NoPreparedNumber,
     DuplicateNodeId,
     EdgeFromUnknownNode,
     EdgeToUnknownNode,
@@ -295,6 +301,7 @@ pub fn validate_as(flow: &Flow, own: Option<&FlowId>, directory: &dyn Directory)
     check_own_mailboxes(flow, &nodes, &reached, directory, &mut validation);
     check_no_voice_block_under_a_transcript(flow, &nodes, &reached, &mut validation);
     check_translate_steps(flow, &nodes, &reached, &mut validation);
+    dial_to::check(flow, &mut validation);
     validation
 }
 
@@ -3458,6 +3465,7 @@ mod tests {
                         trunks: vec![crate::ids::TrunkId::from("carrier")],
                         every_outbound_trunk: false,
                         whatsapp: None,
+                        to: None,
                         number: form,
                         caller_id: crate::model::CallerId::Trunk,
                         ring_secs: 30,

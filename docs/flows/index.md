@@ -13,7 +13,8 @@ runs from a port to the next block. A port carries at most one cable; a block ca
 
 Every port has to be connected before a flow can be published, so no call is ever left with nowhere to go.
 The exceptions are the ones a block answers for itself: a Dial out block's failure ports, the
-`transferred` port of the voice blocks, and their `queue_failover` port (where a bot put the caller in a queue
+`transferred` port of the voice blocks, a Prepare bot block's `ready_record` (which left unconnected takes
+`ready`), `dial` and `dial_record`, and the voice blocks' `queue_failover` port (where a bot put the caller in a queue
 and the wait ran out), which left unconnected takes `unavailable`. A block that hands the call to a person (a ring that is answered,
 a queue agent who picks up, a call placed out that connects) ends the flow for that call, so only its
 failure ports carry on.

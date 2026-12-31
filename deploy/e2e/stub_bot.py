@@ -49,7 +49,8 @@ of the first says what each request was answered with (`originates`).
 **Stopping the recording** is `--stop-recording N`: the caller's connection posts
 `/voice/sessions/{token}/recording/stop` N times in a row after it has listened, and the summary says what each
 was answered with (`recording_stops`), so the first's `stopped: true` and a repeat's `already_stopped` are both
-on record. `--record` makes the ready callback of a Prepare bot say `{"record": true}`.
+on record. `--record` makes the ready callback of a Prepare bot say `{"record": true}`, and `--dial NUMBER` makes
+it give a number for the flow to dial; refused one (`dial_refused` is the answer), the bot says a plain ready.
 
 **A Prepare bot block is two more kinds of connection on the same port**: a plain HTTP `POST /prepare`, which is
 the PBX telling the bot about a call that is still ringing, and a later one carrying `{"event": "cancelled"}`
@@ -418,8 +419,15 @@ def serve_prepare(
     # Asking for the call to be recorded, which a Prepare bot block turns into its `ready_record` port.
     if getattr(arguments, "record", False):
         said["record"] = True
-    seen["ready_status"], _ = call_pbx(arguments.pbx, ready_path, arguments.secret, said)
+    # A number for the flow to dial, instead of this bot taking the call.
+    if getattr(arguments, "dial", ""):
+        said["dial"] = arguments.dial
+    seen["ready_status"], answer = call_pbx(arguments.pbx, ready_path, arguments.secret, said)
     seen["ready_said"] = said
+    # A number that was refused leaves the call waiting, so the bot takes it after all.
+    if "dial" in said and seen["ready_status"] == 422:
+        seen["dial_refused"] = answer
+        seen["ready_status"], _ = call_pbx(arguments.pbx, ready_path, arguments.secret, {})
     return seen
 
 
@@ -839,6 +847,7 @@ def main() -> int:
         help="once a transfer into a queue was answered `queued`, read the transfer's state twice a second for up "
         "to this long and record the distinct states seen (GET /voice/sessions/{token}/transfer)",
     )
+    parser.add_argument("--dial", default="", help="the number a ready callback gives the flow to dial")
     parser.add_argument("--result", default="", help="a file to write what the bot saw into")
     arguments = parser.parse_args()
 

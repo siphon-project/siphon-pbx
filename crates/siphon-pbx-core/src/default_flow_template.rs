@@ -606,11 +606,13 @@ pub(crate) async fn refuse_while_named(client: &impl GenericClient, endpoint: &s
 
 #[cfg(test)]
 mod tests {
-    use siphon_pbx_flow::ids::{PortId, TransferDestinationName};
+    use siphon_pbx_flow::ids::{PortId, TransferDestinationName, TrunkId};
     use siphon_pbx_flow::model::{
-        Announcement, Edge, GoToFlow, Node, Position, PrepareVoiceBot, RecordCall,
-        RemoteAnnouncement, SpokenOption, VoiceBot, VoiceMenu, port,
+        Announcement, CallerId, DialOut, DialTo, Edge, GoToFlow, Node, Position, PrepareVoiceBot,
+        RecordCall, RemoteAnnouncement, SpokenOption, VoiceBot, VoiceMenu, port, variable,
     };
+    use siphon_pbx_flow::numbers::NumberForm;
+    use siphon_pbx_flow::validate::IssueCode;
 
     use super::*;
 
@@ -746,6 +748,54 @@ mod tests {
         assert!(!nothing.is_publishable());
     }
 
+    /// A bot may send the caller to a person in every organisation the template is given to: the Dial out is
+    /// over whichever outbound trunks each has, and names no number of its own.
+    #[test]
+    fn a_template_whose_bot_may_give_a_number_to_dial_is_accepted_over_every_outbound_trunk() {
+        let mut flow = recorded_bot_flow();
+        flow.nodes.push(node(
+            "person",
+            Block::DialOut(DialOut {
+                trunks: Vec::new(),
+                every_outbound_trunk: true,
+                whatsapp: None,
+                to: Some(DialTo::Variable {
+                    name: variable::PREPARED_NUMBER.to_owned(),
+                }),
+                number: NumberForm::E164,
+                caller_id: CallerId::Trunk,
+                ring_secs: 30,
+            }),
+        ));
+        flow.edges.push(edge("prepare", port::DIAL, "person"));
+        for port in [port::NO_ANSWER, port::BUSY, port::REJECTED, port::NO_ROUTE] {
+            flow.edges.push(edge("person", port, "down"));
+        }
+        assert_eq!(refusals_of(&flow), Vec::new());
+        let directory = provided_directory(
+            &VoiceBotId::from(BOT),
+            Some(&AnnouncementEndpointId::from(ENDPOINT)),
+            &notice_prompts(),
+            4_000,
+        );
+        let validation = validate(&flow, &directory);
+        assert!(validation.is_publishable(), "{:#?}", validation.issues);
+        assert!(
+            !validation
+                .issues
+                .iter()
+                .any(|issue| issue.code == IssueCode::NoPreparedNumber),
+            "{:#?}",
+            validation.issues
+        );
+        // The control: named trunks are one organisation's own.
+        if let Some(Block::DialOut(dial)) = flow.nodes.last_mut().map(|node| &mut node.block) {
+            dial.every_outbound_trunk = false;
+            dial.trunks = vec![TrunkId::from("carrier")];
+        }
+        assert!(!refusals_of(&flow).is_empty());
+    }
+
     #[test]
     fn a_flow_with_no_entry_or_several_is_refused() {
         let mut none = recorded_bot_flow();
@@ -866,11 +916,9 @@ mod tests {
 
     #[test]
     fn everything_that_is_one_organisations_own_is_refused_by_kind_and_node() {
-        use siphon_pbx_flow::ids::{
-            ExtensionId, MailboxId, QueueId, ScheduleId, ToggleId, TrunkId,
-        };
+        use siphon_pbx_flow::ids::{ExtensionId, MailboxId, QueueId, ScheduleId, ToggleId};
         use siphon_pbx_flow::model::{
-            DialOut, ExtensionStatus, Override, QueueBlock, RingExtension, TimeSchedule, Voicemail,
+            ExtensionStatus, Override, QueueBlock, RingExtension, TimeSchedule, Voicemail,
             VoicemailTarget,
         };
         let cases: Vec<(&str, Block, RefusalCode, &str)> = vec![
@@ -931,6 +979,7 @@ mod tests {
                     trunks: vec![TrunkId::from("carrier")],
                     every_outbound_trunk: false,
                     whatsapp: None,
+                    to: None,
                     number: siphon_pbx_flow::numbers::NumberForm::E164,
                     caller_id: siphon_pbx_flow::model::CallerId::Trunk,
                     ring_secs: 30,

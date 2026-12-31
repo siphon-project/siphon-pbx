@@ -677,6 +677,7 @@ class _PreparePbx(BaseHTTPRequestHandler):
     """A PBX holding one preparing session: it serves the brief and takes the ready callback."""
 
     requests: list = []
+    refuses_a_number = False
 
     def do_GET(self) -> None:  # noqa: N802 - the name http.server calls
         _PreparePbx.requests.append(("GET", self.path, self.headers.get("authorization"), None))
@@ -691,6 +692,13 @@ class _PreparePbx(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
         _PreparePbx.requests.append(("POST", self.path, self.headers.get("authorization"), body))
+        if "dial" in body and _PreparePbx.refuses_a_number:
+            raw = json.dumps({"reason": "any_number_not_allowed", "message": "no"}).encode()
+            self.send_response(422)
+            self.send_header("content-length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         self.send_response(204)
         self.end_headers()
 
@@ -728,6 +736,7 @@ class PrepareNotices(unittest.TestCase):
 
     def setUp(self) -> None:
         _PreparePbx.requests = []
+        _PreparePbx.refuses_a_number = False
         self.server = HTTPServer(("127.0.0.1", 0), _PreparePbx)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.server.server_port}"
@@ -737,20 +746,20 @@ class PrepareNotices(unittest.TestCase):
         self.server.server_close()
 
     def _arguments(
-        self, mode: str = "ready", connect: str = "", record: bool = False
+        self, mode: str = "ready", connect: str = "", record: bool = False, dial: str = ""
     ) -> argparse.Namespace:
         return argparse.Namespace(
             pbx=self.base, secret="a-long-enough-secret", prepare=mode, prepare_delay_secs=0.1,
-            connect=connect, record=record,
+            connect=connect, record=record, dial=dial,
         )
 
     def _post(
-        self, raw: bytes, mode: str = "ready", connect: str = "", record: bool = False
+        self, raw: bytes, mode: str = "ready", connect: str = "", record: bool = False, dial: str = ""
     ) -> tuple[dict, bytes]:
         ours, theirs = socket.socketpair()
         try:
             ours.sendall(raw)
-            seen = stub_bot.serve_one_call(theirs, self._arguments(mode, connect, record))
+            seen = stub_bot.serve_one_call(theirs, self._arguments(mode, connect, record, dial))
             theirs.close()
             answer = b""
             while True:
@@ -790,6 +799,18 @@ class PrepareNotices(unittest.TestCase):
         seen, _ = self._post(_signed_post("a-long-enough-secret", self.PAYLOAD))
         self.assertEqual(seen["ready_said"], {})
         self.assertEqual(_PreparePbx.requests[1][3], {})
+
+    def test_a_ready_gives_a_number_and_takes_the_call_after_all_when_it_is_refused(self) -> None:
+        seen, _ = self._post(_signed_post("a-long-enough-secret", self.PAYLOAD), dial="+15550142")
+        self.assertEqual(seen["ready_status"], 204)
+        self.assertNotIn("dial_refused", seen)
+        self.assertEqual([body for _, _, _, body in _PreparePbx.requests[1:]], [{"dial": "+15550142"}])
+        _PreparePbx.requests = []
+        _PreparePbx.refuses_a_number = True
+        seen, _ = self._post(_signed_post("a-long-enough-secret", self.PAYLOAD), dial="+15550142")
+        self.assertEqual(seen["dial_refused"]["reason"], "any_number_not_allowed")
+        self.assertEqual(seen["ready_status"], 204)
+        self.assertEqual([body for _, _, _, body in _PreparePbx.requests[1:]], [{"dial": "+15550142"}, {}])
 
     def test_a_ready_names_the_instance_when_told_to(self) -> None:
         seen, _ = self._post(

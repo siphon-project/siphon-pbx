@@ -216,7 +216,7 @@ export function blockParams(block: Block, directory: Directory): string[] {
       return [agentSummary(queue.members), `max wait ${duration(queue.max_wait_secs * 1000)}`];
     }
     case "dial_out":
-      return [`${block.ring_secs} s`];
+      return block.to ? ["the number the bot gave", `${block.ring_secs} s`] : [`${block.ring_secs} s`];
     case "divert": {
       const why = DIVERT_REASON_LABELS[block.reason].toLowerCase();
       const target = block.target;

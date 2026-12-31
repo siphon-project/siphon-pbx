@@ -32,6 +32,7 @@ import {
   MAILBOX_OWNER_LABELS,
   NUMBER_FORM_LABELS,
   portId,
+  PREPARED_NUMBER,
   REJECT_CAUSE_LABELS,
   REJECT_CAUSES,
   RINGING_EXTENSION,
@@ -1782,6 +1783,24 @@ function Settings({
               }
             />
           </Field>
+          <Field
+            label="Number to call"
+            hint="A Prepare bot block's dial outputs carry a number from the bot. One of your own extensions rings directly, except on WhatsApp."
+          >
+            <select
+              className="select"
+              value={block.to ? "prepared" : "dialled"}
+              onChange={(event) =>
+                onChange({
+                  ...block,
+                  to: event.target.value === "prepared" ? { from: "variable", name: PREPARED_NUMBER } : undefined,
+                })
+              }
+            >
+              <option value="dialled">The number that was dialled</option>
+              <option value="prepared">The number the bot gave</option>
+            </select>
+          </Field>
           {block.whatsapp ? (
             <>
               <Field label="Business number" hint="The number the call comes from, in international form.">
@@ -2135,6 +2154,11 @@ function Settings({
             The ready and record output is for a bot that says it is ready and asks for the call to be
             recorded, so you can send that call through a Record step. Leave it unconnected and that bot takes
             the ready output like any other.
+          </p>
+          <p className="faint" style={{ fontSize: 12, margin: 0 }}>
+            The dial outputs are for a bot that gives a number instead of taking the call. Lead them to a Dial
+            out set to call the number the bot gave; dial and record is for one that also asks for a recording.
+            The settings must let the bot send a caller to any number.
           </p>
         </>
       );

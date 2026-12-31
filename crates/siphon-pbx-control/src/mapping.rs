@@ -8,7 +8,7 @@
 //! joining one introduces the caller to a host shared with every other caller in that line, which
 //! then asks this call for the hold music, the announcements and the rings — see [`crate::queues`].
 
-use siphon_pbx_flow::executor::{Command, DivertTo, HangupCause, TimerId, VoiceOption};
+use siphon_pbx_flow::executor::{Command, DialPorts, DivertTo, HangupCause, TimerId, VoiceOption};
 use siphon_pbx_flow::ids::{
     AnnouncementEndpointId, ExtensionId, FlowId, MailboxId, PromptId, ToggleId,
     TransferDestinationName, TrunkId, VoiceBotId,
@@ -159,6 +159,8 @@ pub enum Action {
         ring: bool,
         /// How long the block waits, told to the bot.
         max_wait_secs: u16,
+        /// Which dial ports the flow connected.
+        dial: DialPorts,
     },
     /// Pick one bot of a block's pool for this call and hold a place on it, answered by
     /// [`siphon_pbx_flow::executor::Event::PoolBotChosen`] or `PoolBotUnavailable`. Which bot is read from
@@ -459,10 +461,12 @@ pub fn translate(command: &Command) -> Action {
             bot,
             ring,
             max_wait_secs,
+            dial,
         } => Action::PrepareVoiceBot {
             bot: bot.clone(),
             ring: *ring,
             max_wait_secs: *max_wait_secs,
+            dial: *dial,
         },
         Command::ChoosePoolBot { pool, excluded } => Action::ChoosePoolBot {
             pool: pool.clone(),
@@ -872,11 +876,19 @@ mod tests {
                 bot: VoiceBotId::from("assistant"),
                 ring: true,
                 max_wait_secs: 10,
+                dial: DialPorts {
+                    dial: true,
+                    dial_record: false,
+                },
             }),
             Action::PrepareVoiceBot {
                 bot: VoiceBotId::from("assistant"),
                 ring: true,
                 max_wait_secs: 10,
+                dial: DialPorts {
+                    dial: true,
+                    dial_record: false,
+                },
             }
         );
         assert_eq!(

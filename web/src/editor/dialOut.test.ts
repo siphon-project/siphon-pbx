@@ -4,11 +4,14 @@
 // is placed. Someone reading a flow they did not draw should be able to tell the two apart without
 // opening the block, because only the second keeps working when a trunk is replaced.
 
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { Block } from "../flow/model";
+import { type Block, PREPARED_NUMBER } from "../flow/model";
 import type { Trunk } from "../api/types";
 import type { Directory } from "../directory";
-import { blockTitle } from "./summary";
+import { BlockForm } from "./BlockForm";
+import { blockParams, blockTitle } from "./summary";
 
 const directory: Directory = {
   loaded: true,
@@ -61,5 +64,29 @@ describe("a Dial out block", () => {
     const toWhatsApp = { ...dialOut([]), whatsapp: { business_number: "+442079460120" } } as Block;
     expect(blockTitle(toWhatsApp, directory)).toBe("WhatsApp from +442079460120");
     expect(blockTitle(dialOut(["11111111-1111-4111-8111-111111111111"]), directory)).toBe("carrier");
+  });
+
+  const callingTheBotsNumber = { ...dialOut([], true), to: { from: "variable", name: PREPARED_NUMBER } } as Block;
+
+  it("says on the canvas when it calls the number a bot gave, and nothing when it calls the dialled one", () => {
+    expect(blockParams(callingTheBotsNumber, directory)).toEqual(["the number the bot gave", "30 s"]);
+    expect(blockParams(dialOut([], true), directory)).toEqual(["30 s"]);
+  });
+
+  it("offers the choice of number, for a trunk and for WhatsApp alike", () => {
+    const form = (block: Block) =>
+      renderToStaticMarkup(
+        createElement(BlockForm, {
+          node: { id: "out", position: { x: 0, y: 0 }, block },
+          flow: { name: "Main line", nodes: [], edges: [] },
+          directory,
+          onChange: () => {},
+          onPick: () => {},
+        }),
+      );
+    expect(form(dialOut([], true))).toContain('<option value="dialled" selected="">');
+    expect(form(callingTheBotsNumber)).toContain('<option value="prepared" selected="">');
+    const onWhatsApp = { ...callingTheBotsNumber, whatsapp: { business_number: "+442079460120" } } as Block;
+    expect(form(onWhatsApp)).toContain('<option value="prepared" selected="">');
   });
 });

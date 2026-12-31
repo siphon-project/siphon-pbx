@@ -651,6 +651,12 @@ impl StaticDirectory {
         self
     }
 
+    /// Take the dialling plan away again: an organisation that has not set one up.
+    pub fn without_number_plan(mut self) -> Self {
+        self.number_plan = None;
+        self
+    }
+
     /// Say which numbers the organisation owns. Without it nobody has said, and a flow's claims are not held
     /// to a list ([`Directory::owned_numbers`]).
     pub fn with_owned_numbers(mut self, numbers: OwnedNumbers) -> Self {

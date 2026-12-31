@@ -133,6 +133,14 @@
 #                                      the caller's number, in the shape the published fixture pins; a
 #                                      second call whose caller withheld their number (`Privacy: id`, an
 #                                      anonymous From) is sent as withheld, the number nowhere in the brief
+#   a bot that gives a number          200: told about the call while it rings, the bot answers with a number and
+#     instead of taking the call       the flow dials it. The carrier receives that number and the caller is
+#                                      answered only when it answers; an own extension's phone rings and the
+#                                      carrier sees nothing; a number shaped like an extension goes to the trunk
+#                                      that carries them; a recording asked for is kept; a busy person is a 486;
+#                                      with any number off the bot is refused and takes the call itself; a
+#                                      number the outbound flow refuses (abroad) is refused 422 and never
+#                                      dialled, while a national one through that same flow is
 #   a new organisation starts with    200: `voice-bot apply` turns the setting on and says only that
 #     a flow to that bot               changed; the organisation that existed keeps its flows unchanged; a
 #                                      new one starts with one published flow on its catch-all, and a call
@@ -6916,6 +6924,255 @@ if ! docker run --rm $(sipp_network) \
   fail "250 was not refused 404 once no trunk carried extensions"
 fi
 printf '   (250: stopped by the flow through a plain carrier, carried to the other system, refused 404 once off)\n'
+
+fi
+if step 2 "a voice bot that answers the prepare step with a number: the flow dials it while the caller hears ringing, on a trunk, on an extension's phone, recorded, busy, or not at all when it may not"; then
+# The Prepare bot block of the step far above, whose bot now says `{"dial": number}` instead of taking the call.
+# Everything is read off the wire or off the call's own record: what the carrier was sent, what the phone was
+# sent, when the caller was answered, and that the bot was let go rather than dialled for its media.
+#
+# One flow serves every case, so what differs between two calls is only what the bot said.
+configure_stub_bots
+set_stub_bot_prepare "$bot_id" Assistant "$BOT_PORT" "$bot_secret" "http://$stack_address:$BOT_PORT/prepare" none
+given_any_number() {
+  api_call PUT /settings/transfer-destinations \
+    "$(jq -cn --argjson any "$1" '{destinations: [], allow_any_number: $any}')" >/dev/null ||
+    fail "the organisation's any number setting could not be set to $1"
+}
+given_any_number true
+api_call PUT "/trunks/$link_trunk" "$(link_trunk_settings true)" | jq -e '.carries_extensions == true' >/dev/null ||
+  fail "the trunk to the other phone system would not carry extensions again"
+given_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg bot "$bot_id" \
+  --arg carrier "$carrier_trunk" --arg link "$link_trunk" '{
+  name: "Prepared, or put through to whom the bot says",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550167"]}},
+    {id: "prepare", position: {x: 200, y: 0}, block: {type: "prepare_voice_bot", bot: $bot, max_wait_secs: 20}},
+    {id: "talk", position: {x: 400, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Ask how you can help.", max_secs: 30}},
+    {id: "tape", position: {x: 400, y: 200}, block: {type: "record_call", announcement: null, max_secs: 600}},
+    {id: "hold", position: {x: 600, y: 200}, block: {type: "announcement", prompt: $prompt}},
+    {id: "person", position: {x: 800, y: 100}, block: {type: "dial_out", trunks: [$carrier, $link],
+      to: {from: "variable", name: "prepared.number"},
+      number: {form: "as_dialled"}, caller_id: {from: "trunk"}, ring_secs: 20}},
+    {id: "done", position: {x: 1000, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "prepare"},
+    {from: "prepare", port: "ready", to: "talk"},
+    {from: "prepare", port: "dial", to: "person"},
+    {from: "prepare", port: "dial_record", to: "tape"},
+    {from: "prepare", port: "unavailable", to: "done"},
+    {from: "tape", port: "next", to: "hold"},
+    {from: "tape", port: "failed", to: "hold"},
+    {from: "hold", port: "next", to: "person"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "done"}
+  ]
+}')")"
+
+# given_far_end <scenario> <port> <media port>: a far end on a trunk's port, whose log says what it was sent.
+given_far_end() {
+  rm -rf "$work/given-$2"
+  mkdir -p "$work/given-$2"
+  chmod 777 "$work/given-$2"
+  docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" --volume "$work/given-$2:/far" --workdir /far \
+    "$sipp_image" -sf "/scenarios/$1" -i "$stack_address" -p "$2" -mi "$stack_address" -mp "$3" \
+    -m 10 -timeout 180s -trace_msg -message_file /far/messages.log
+}
+given_received() { tr -d '\r' <"$work/given-$1/messages.log" 2>/dev/null || true; }
+# given_bot <call id>: the bot was told, was let go once and never got a media connection.
+given_bot() {
+  jq -es '([.[] | select(.event == "prepare" and .ready_status == 204)] | length == 1)
+    and ([.[] | select(.event == "cancelled" and .signature_valid)] | length == 1)
+    and ([.[] | select(.target != null)] | length == 0)' <<<"$(stub_summaries "$1")" >/dev/null || {
+    cat "$work/bot-$1.log" >&2
+    fail "a bot that gave a number was not let go of once, without its media being dialled ($1)"
+  }
+}
+
+# The carrier takes three seconds to answer, which is what separates the bot's word from the caller's answer.
+sed 's|  <send retrans="500">|  <pause milliseconds="3000" />\n\n&|' "$here/carrier_uas.xml" \
+  >"$work/scenarios/carrier_answers_late_uas.xml"
+grep -q 'milliseconds="3000"' "$work/scenarios/carrier_answers_late_uas.xml" ||
+  fail "the late carrier answers at once"
+cp "$here/carrier_answers_bridged_uas.xml" "$here/carrier_busy_uas.xml" "$here/carrier_uas.xml" \
+  "$here/invite_ring_answered_uac.xml" "$here/invite_recorded_uac.xml" "$here/phone_answers_uas.xml" \
+  "$work/scenarios/"
+sed -e 's/EXPECTED_STATUS/486/' -e 's|  <recv response="100" optional="true" />|&\n  <recv response="180" optional="true" />|' \
+  "$here/invite_final_uac.xml" >"$work/scenarios/invite_rung_then_486.xml"
+
+# 1. A number outside, over the carrier.
+carrier_container="$(given_far_end carrier_answers_late_uas.xml 5090 6090)"
+call_id="e2e-given-number-$run@example.invalid"
+serve_prepared_call invite_ring_answered_uac.xml +15550167 "$call_id" \
+  "--prepare ready --prepare-delay-secs 1 --dial +15550188" 2
+grep -qE '^INVITE sip:\+15550188@' <<<"$(given_received 5090)" ||
+  fail "the carrier was not sent the number the bot gave: $(given_received 5090)"
+given_bot "$call_id"
+rang_at="$(sipp_logged_epoch "$work/sipp-out/$call_id.log" "SIP/2.0 180")"
+answered_at="$(sipp_logged_epoch "$work/sipp-out/$call_id.log" "SIP/2.0 200")"
+ready_at="$(stub_summaries "$call_id" | jq -r 'select(.event == "prepare") | .prepared_at')"
+[ -n "$rang_at" ] && [ -n "$answered_at" ] && [ -n "$ready_at" ] || fail "no ring, answer or ready time to compare"
+awk -v alerted="$rang_at" -v ready="$ready_at" -v answer="$answered_at" \
+  'BEGIN { exit !(alerted < ready && answer - ready >= 2.5) }' ||
+  fail "the caller was answered before the person was: 180 at $rang_at, the bot at $ready_at, 200 at $answered_at"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$given_flow" '.flow_id == $flow and .final_code == 200
+  and .dialled_number == "+15550167"
+  and (.legs | length == 1) and (.legs[0] | .outcome == "answered" and (.target | test("^sip:\\+15550188@.*:5090$")))
+  and .outcome.outcome == "dialled_out" and .outcome.number == "+15550188"
+  and (.trace | any(.node == "prepare" and .step == "left" and .port == "dial"))' <<<"$record" >/dev/null ||
+  fail "the call put through to the number the bot gave was kept as $record"
+
+# 2. One of the organisation's own extensions: its phone rings, and the carrier still listening is sent nothing.
+given_extension="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | max + 1')"
+api_call POST /extensions "$(jq -cn --arg number "$given_extension" \
+  '{number: $number, name: "Put through desk", voicemail: false}')" >/dev/null
+given_password="$(api_call POST "/extensions/$given_extension/credential" | jq -r .password)"
+[ -n "$given_password" ] && [ "$given_password" != null ] || fail "no credential for extension $given_extension"
+register_phone office.test "$given_extension" "$given_password" 10s 5176 ||
+  fail "extension $given_extension did not register"
+wait_for_binding_from "$given_extension" 5176
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" -sf /scenarios/phone_answers_uas.xml \
+  -i "$stack_address" -p 5176 -mi "$stack_address" -mp 6338 -m 1 -timeout 120s)"
+call_id="e2e-given-extension-$run@example.invalid"
+serve_prepared_call invite_ring_answered_uac.xml +15550167 "$call_id" \
+  "--prepare ready --prepare-delay-secs 1 --dial $given_extension" 2
+phone_passed "$phone_container" "extension $given_extension rung for the number the bot gave"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+given_bot "$call_id"
+[ "$(grep -cE '^INVITE sip:' <<<"$(given_received 5090)")" = 1 ] ||
+  fail "the carrier was sent a call for one of the organisation's own extensions: $(given_received 5090)"
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+record="$(call_record "$call_id")"
+jq -e --arg extension "$given_extension" '.final_code == 200 and .outcome.outcome == "answered"
+  and .outcome.by == $extension' <<<"$record" >/dev/null ||
+  fail "the call put through to extension $given_extension was kept as $record"
+
+# 3. A number shaped like an extension that is nobody's here: only the trunk that carries extensions is sent it.
+carrier_container="$(given_far_end carrier_uas.xml 5090 6090)"
+link_carrier="$(given_far_end carrier_uas.xml 5094 6094)"
+call_id="e2e-given-linked-$run@example.invalid"
+serve_prepared_call invite_ring_answered_uac.xml +15550167 "$call_id" \
+  "--prepare ready --prepare-delay-secs 1 --dial 250" 2
+docker rm --force "$carrier_container" "$link_carrier" >/dev/null 2>&1 || true
+grep -qE '^INVITE sip:250@' <<<"$(given_received 5094)" ||
+  fail "the other phone system was never sent 250: $(given_received 5094)"
+if grep -qE '^INVITE sip:' <<<"$(given_received 5090)"; then
+  fail "the carrier that does not carry extensions was sent 250: $(given_received 5090)"
+fi
+given_bot "$call_id"
+
+# 4. The bot also asks for a recording, so the call goes through the Record step on its way to the person.
+carrier_container="$(given_far_end carrier_answers_bridged_uas.xml 5090 6090)"
+call_id="e2e-given-recorded-$run@example.invalid"
+serve_prepared_call invite_recorded_uac.xml +15550167 "$call_id" \
+  "--prepare ready --prepare-delay-secs 1 --record --dial +15550188" 2
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+grep -qE '^INVITE sip:\+15550188@' <<<"$(given_received 5090)" ||
+  fail "the carrier was not sent the number of the recorded call: $(given_received 5090)"
+given_bot "$call_id"
+record="$(call_record "$call_id")"
+jq -e '.trace | any(.node == "prepare" and .step == "left" and .port == "dial_record")' <<<"$record" >/dev/null ||
+  fail "a bot that gave a number and asked for a recording did not take dial_record: $record"
+parts="$(api_call GET "/calls/$(jq -r .id <<<"$record")/recording")"
+jq -e 'length >= 1 and all(.[]; .duration_ms > 500)' <<<"$parts" >/dev/null ||
+  fail "the call the bot asked to have recorded left no recording: $parts"
+api_call DELETE "/calls/$(jq -r .id <<<"$record")/recording" >/dev/null
+
+# 5. The person is busy: with no port drawn for it, the caller is told so.
+carrier_container="$(given_far_end carrier_busy_uas.xml 5090 6090)"
+call_id="e2e-given-busy-$run@example.invalid"
+serve_prepared_call invite_rung_then_486.xml +15550167 "$call_id" \
+  "--prepare ready --prepare-delay-secs 1 --dial +15550188" 2
+grep -qE '^INVITE sip:\+15550188@' <<<"$(given_received 5090)" ||
+  fail "the busy carrier was never called, so the 486 is not its answer"
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+jq -e '.final_code == 486' <<<"$(call_record "$call_id")" >/dev/null ||
+  fail "the call to a busy person was kept as $(call_record "$call_id")"
+
+# 6. With any number switched off the same bot is refused, says a plain ready, and has the call as it always did.
+given_any_number false
+carrier_container="$(given_far_end carrier_uas.xml 5090 6090)"
+call_id="e2e-given-refused-$run@example.invalid"
+serve_prepared_call invite_prepare_bot_uac.xml +15550167 "$call_id" \
+  "--finish --prepare ready --prepare-delay-secs 1 --dial +15550188" 2
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+carrier_container=""
+jq -es 'any(.[]; .dial_refused.reason == "any_number_not_allowed" and .ready_status == 204)
+  and any(.[]; .target != null and .report_status == 204)' <<<"$(stub_summaries "$call_id")" >/dev/null || {
+  cat "$work/bot-$call_id.log" >&2
+  fail "a bot refused its number did not go on to take the call"
+}
+if grep -qE '^INVITE sip:' <<<"$(given_received 5090)"; then
+  fail "a number the organisation does not allow was dialled: $(given_received 5090)"
+fi
+
+# 7. The organisation's outbound flow refuses numbers abroad, as its phones' toll gate: a bot that gives one is
+# refused 422 with the outbound flow's reason, nothing reaches the carrier, and the bot takes the call itself.
+given_any_number true
+abroad_refused_flow="$(publish_flow "$(jq -cn --arg trunk "$carrier_trunk" '{
+  name: "Calls out at home only",
+  nodes: [
+    {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+    {id: "where", position: {x: 200, y: 0}, block: {type: "destination"}},
+    {id: "carrier", position: {x: 400, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}},
+    {id: "refused", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "start", port: "next", to: "where"},
+    {from: "where", port: "national", to: "carrier"},
+    {from: "where", port: "international", to: "refused"},
+    {from: "where", port: "premium", to: "refused"},
+    {from: "where", port: "emergency", to: "refused"},
+    {from: "where", port: "internal", to: "refused"},
+    {from: "where", port: "other", to: "refused"}
+  ]
+}')")"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$abroad_refused_flow" '{flow_id: $flow}')" >/dev/null ||
+  fail "the outbound flow that refuses numbers abroad could not be made the organisation's"
+carrier_container="$(given_far_end carrier_uas.xml 5090 6090)"
+call_id="e2e-given-abroad-$run@example.invalid"
+serve_prepared_call invite_prepare_bot_uac.xml +15550167 "$call_id" \
+  "--finish --prepare ready --prepare-delay-secs 1 --dial +442079460123" 2
+jq -es 'any(.[]; .dial_refused.reason == "outbound_flow_refuses" and .ready_status == 204)
+  and any(.[]; .target != null and .report_status == 204)' <<<"$(stub_summaries "$call_id")" >/dev/null || {
+  cat "$work/bot-$call_id.log" >&2
+  fail "a number abroad that the outbound flow refuses was not refused to the bot, or the bot did not take the call"
+}
+if grep -qE '^INVITE sip:' <<<"$(given_received 5090)"; then
+  docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+  fail "a number the outbound flow refuses was dialled: $(given_received 5090)"
+fi
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+
+# 8. The control: a national number, through the same outbound flow, is dialled over the carrier.
+carrier_container="$(given_far_end carrier_uas.xml 5090 6090)"
+call_id="e2e-given-national-$run@example.invalid"
+serve_prepared_call invite_ring_answered_uac.xml +15550167 "$call_id" \
+  "--prepare ready --prepare-delay-secs 1 --dial +15550188" 2
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+carrier_container=""
+grep -qE '^INVITE sip:\+15550188@' <<<"$(given_received 5090)" ||
+  fail "a national number through the outbound flow that refuses only numbers abroad was not dialled: $(given_received 5090)"
+given_bot "$call_id"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null ||
+  fail "the organisation's outbound flow could not be put back"
+api_call DELETE "/flows/$abroad_refused_flow" >/dev/null ||
+  fail "the outbound flow that refuses numbers abroad could not be removed"
+
+api_call DELETE "/flows/$given_flow" >/dev/null || fail "the flow that dials for the bot could not be removed"
+api_call DELETE "/extensions/$given_extension" >/dev/null || fail "extension $given_extension could not be removed"
+api_call PUT "/trunks/$link_trunk" "$(link_trunk_settings false)" >/dev/null
+set_stub_bot_prepare "$bot_id" Assistant "$BOT_PORT" "$bot_secret" "" none
+printf '   (dialled on a trunk, on an extension, on a linked system, recorded, busy; refused by the setting and by the outbound flow, and the bot took the call; national dialled through that flow)\n'
 
 fi
 if step 2+13 "what a carrier is offered for its media comes from its own trunk, and the trunk can override the inference"; then

@@ -745,6 +745,9 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         | IssueCode::WhatsAppBesideTrunks
         | IssueCode::InvalidWhatsAppNumber
         | IssueCode::WhatsAppSetting
+        // Which number a dial out places, and the Prepare bot port that supplies it, are the graph's shape.
+        | IssueCode::DialToAnotherVariable
+        | IssueCode::NoPreparedNumber
         | IssueCode::NoRingingExtension
         | IssueCode::NoExtensionMailbox
         | IssueCode::NoInstructions
@@ -1641,6 +1644,8 @@ mod tests {
             IssueCode::WhatsAppBesideTrunks,
             IssueCode::InvalidWhatsAppNumber,
             IssueCode::WhatsAppSetting,
+            IssueCode::DialToAnotherVariable,
+            IssueCode::NoPreparedNumber,
         ] {
             assert!(
                 !needs_the_organisations_own_data(code),
