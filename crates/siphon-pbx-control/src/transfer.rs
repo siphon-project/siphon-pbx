@@ -247,6 +247,26 @@ pub enum Refusal {
     /// the extension exists and the organisation does place calls, and in a minute the phone may be on
     /// again. Telling a phone `603` here would say "nobody anywhere will ever accept this".
     NotPlaced { asked: Asked },
+    /// The REFER came from the phone of a voice bot's warm transfer consult. See [`OnTheConsult`].
+    OnTheConsult(OnTheConsult),
+}
+
+/// Why a REFER from the phone of a voice bot's warm transfer consult is not carried out.
+///
+/// The consult is a call of its own, placed by this PBX on a channel of its own and bridged to the caller's
+/// once the destination accepts. A REFER from its phone therefore arrives on the consult's call, and
+/// siphon-sip's siphon-terminated transfer re-pairs the legs of that one call, which leaves the caller, who
+/// is on the other call of the bridge, where they are (`docs/cookbook/call-transfer.md`, "a call a controller
+/// bridged", read at `v1.32.0`). Answered at once with a status of its own rather than left to the decision
+/// deadline's bare `603`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnTheConsult {
+    /// The caller is not joined yet: the consult's bot is still talking to the person, and there is no call
+    /// to transfer. Pressing transfer in the middle of the bot's question is not an answer to it.
+    BotStillTalking,
+    /// The caller is joined, and the phone is entitled to ask for what it asked: it is what a bridged pair
+    /// cannot carry out. `asked` is kept so the log says what was wanted.
+    Joined { asked: Asked },
 }
 
 /// The final response a refusal is answered with, and the reason phrase that goes beside it.
@@ -273,6 +293,8 @@ impl Refusal {
             // RFC 3261 §21.4.19: the target is not available *now*. The one refusal here a retry can
             // get past, so it is the one that is not a 6xx.
             Self::NotPlaced { .. } => 480,
+            // Nobody will carry this out on this call, however often it is asked: not a retryable status.
+            Self::OnTheConsult(_) => 603,
         }
     }
 
@@ -286,6 +308,8 @@ impl Refusal {
             // as well against a release that answers nothing at all.
             Self::Unserved { .. } => "Transfer Not Available",
             Self::NotPlaced { .. } => "Transfer Target Unavailable",
+            Self::OnTheConsult(OnTheConsult::BotStillTalking) => "Consult In Progress",
+            Self::OnTheConsult(OnTheConsult::Joined { .. }) => "Joined Call Cannot Transfer",
         }
     }
 
@@ -321,6 +345,15 @@ impl Refusal {
             } => {
                 "the transfer was asked for on a Microsoft Teams leg, and a transfer through Teams is not \
                  carried out by this release"
+            }
+            Self::OnTheConsult(OnTheConsult::BotStillTalking) => {
+                "the phone asked to transfer while the voice bot that placed the consult was still \
+                 talking to the person, so the caller is not joined and there is no call to transfer"
+            }
+            Self::OnTheConsult(OnTheConsult::Joined { .. }) => {
+                "the phone asked to transfer a call it was joined to by a warm transfer: the caller is \
+                 on the other call of a bridge, and siphon-sip's terminated transfer moves only the \
+                 legs of the call the REFER arrived on, so it cannot hand the caller over"
             }
             Self::NotPlaced {
                 asked: Asked::ToExtension(_),
@@ -852,5 +885,26 @@ mod tests {
         assert_eq!(refusals[0].code(), 400);
         assert_eq!(refusals[1].code(), 403);
         assert_eq!(refusals[3].code(), 603);
+    }
+
+    /// A REFER from a warm transfer's consult is answered with a phrase of its own, one per state, and neither is
+    /// the bare `Decline` of siphon-sip's deadline, nor the phrase of a refusal a dialled leg gets.
+    #[test]
+    fn a_consults_refusals_each_have_their_own_phrase() {
+        let talking = Refusal::OnTheConsult(OnTheConsult::BotStillTalking);
+        let joined = Refusal::OnTheConsult(OnTheConsult::Joined {
+            asked: Asked::ToExtension(ExtensionId::from("203")),
+        });
+        let unserved = Refusal::Unserved {
+            asked: Asked::ToExtension(ExtensionId::from("203")),
+            gap: Unserved::AttendedTransfer,
+        };
+        for refusal in [&talking, &joined] {
+            assert_eq!(refusal.code(), 603, "{refusal:?}");
+            assert!(!refusal.why().is_empty(), "{refusal:?}");
+            assert_ne!(refusal.reason(), "Decline", "{refusal:?}");
+            assert_ne!(refusal.reason(), unserved.reason(), "{refusal:?}");
+        }
+        assert_ne!(talking.reason(), joined.reason());
     }
 }

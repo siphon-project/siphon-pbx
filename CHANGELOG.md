@@ -21,6 +21,16 @@ All notable changes to siphon-pbx are documented here. The format follows
   international rules hold; the emergency services are refused whatever the flow says. Variable names starting with `prepared.` are now the engine's: a flow that sets one
   of its own must rename it before it is published again. No migration.
 
+### Fixed
+
+- **A phone that took a call through a voice bot's warm transfer pressing transfer on it is answered at once.** Its
+  REFER arrives on the consult's call, which nothing answered, so siphon-sip declined it `603 Decline` at its
+  decision deadline with no cause. It is now declined within the deadline with its own reason phrase: `603 Consult
+  In Progress` while the bot is still asking its question, `603 Joined Call Cannot Transfer` once the caller is
+  joined, and the refusals a dialled leg gets for an attended transfer, a number or a Teams user. The transfer is
+  still not carried out: the caller is on the other call of a bridge, which siphon-sip's terminated transfer does
+  not move (change request filed upstream).
+
 ### Changed
 
 - **siphon-sip 1.32.0.** A bridge that joins a browser's leg into the other leg's relay (siphon-rtp `join_leg`)

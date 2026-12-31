@@ -12795,6 +12795,62 @@ jq -e '.outcome.node == "done"
     and .consult == {answered: false, accepted: false}))' <<<"$record" >/dev/null ||
   fail "the call whose warm transfer nobody answered was kept as $record"
 bot_transfers_audited "$call_id" '[["transfer.no_answer", "support (warm)"]]'
+
+# ── 3b. The destination's phone presses transfer. A REFER on the consult's call is siphon-sip's to hold until a
+# controller answers it, and a PBX that said nothing left the phone waiting out the three-second deadline and then
+# a bare `603 Decline`. Each state is answered at once with a phrase of the PBX's own, which is what the scenarios
+# match: the bot is still asking (not joined), and the caller is joined.
+cp "$here/phone_refers_before_join_uas.xml" "$work/scenarios/phone_refers_before_join_uas.xml"
+cp "$here/phone_refers_after_join_uas.xml" "$work/scenarios/phone_refers_after_join_uas.xml"
+refused_lines_before="$(logged siphon-pbx "the phone of a warm transfer's consult asked to transfer and it was declined")"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_refers_before_join_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 150s)"
+start_warm_bot silent 3
+call_id="e2e-bot-warm-refer-before-join-$run@example.invalid"
+transfer_bot_call invite_voice_bot_long_uac.xml 5141 6244 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a warm transfer whose destination pressed transfer before the join did not go back to the caller's bot"
+}
+phone_passed "$phone_container" "the destination that pressed transfer while the bot was still asking, and was refused with the consult's own phrase"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+seen="$(warm_bot_saw "$call_id")"
+jq -e '[.[] | select(.reattached == true)] | length == 1' <<<"$seen" >/dev/null ||
+  fail "the caller was not given back to the bot after the destination hung up: $seen"
+[ "$(logged siphon-pbx "the phone of a warm transfer's consult asked to transfer and it was declined")" -gt \
+  "$refused_lines_before" ] || fail "the PBX did not log declining the consult phone's transfer before the join"
+
+refused_lines_before="$(logged siphon-pbx "the phone of a warm transfer's consult asked to transfer and it was declined")"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_refers_after_join_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 150s)"
+start_warm_bot accept 2
+call_id="e2e-bot-warm-refer-after-join-$run@example.invalid"
+transfer_bot_call invite_transferred_uac.xml 5141 6244 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a warm transfer whose joined destination pressed transfer did not leave the call as it was"
+}
+phone_passed "$phone_container" "the joined destination that pressed transfer, and was refused with the joined call's own phrase"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+seen="$(warm_bot_saw "$call_id")"
+record="$(call_record "$call_id")"
+# The positive control: the call the REFER was refused on is the one that was joined and completed.
+jq -e '.final_code == 200 and .outcome == {outcome: "transferred", to: "support", mode: "warm"}
+  and (.trace | any(.step == "transfer" and .mode == "warm" and .verdict == "completed"))' <<<"$record" >/dev/null ||
+  fail "the call whose joined destination pressed transfer was kept as $record"
+[ "$(logged siphon-pbx "the phone of a warm transfer's consult asked to transfer and it was declined")" -gt \
+  "$refused_lines_before" ] || fail "the PBX did not log declining the consult phone's transfer after the join"
+
 # The hold prompt is unset again, so nothing after this step holds the prompt and cannot delete it.
 warm_settings "" | jq -e '.hold_prompt == null and .silent_hold == false' >/dev/null ||
   fail "the hold prompt could not be unset"
