@@ -39965,6 +39965,73 @@ async fn two_nodes_list_each_others_calls_and_a_hang_up_reaches_the_node_that_ow
 }
 
 #[tokio::test]
+async fn a_transfer_a_phone_on_one_node_asks_for_is_put_to_the_node_that_owns_the_call_over_the_signed_request()
+ {
+    use siphon_pbx_core::live_call_registry::{LiveCallRegistry, LiveRequest};
+    use siphon_pbx_core::transfer_relay::{
+        RelayError, TransferAnswer, TransferAsk, TransferRelay as _,
+    };
+    // Node A owns a call that rang a phone registered on node B. B asks A, over the signed request, about the
+    // hop's own leg; A's actor answers once it has carried the transfer out. Nothing is faked between them.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let mut node_a = office.as_a_node("node-a", 0, CLUSTER_NETWORK);
+    node_a.state.live_call_registry = Arc::new(LiveCallRegistry::new(node_a.state.node.clone()));
+    let port = listening(siphon_pbx_api::cluster_router(node_a.state.clone())).await;
+    let node_b = office.as_a_node("node-b", port, CLUSTER_NETWORK);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    let (guard, mut requests) = node_a.state.live_call_registry.register(a_live_call(
+        &tenant,
+        "node-a",
+        "on-a@example.invalid",
+        &["202"],
+    ));
+    guard.note_leg("hop-to-b@example.invalid");
+    let actor = tokio::spawn(async move {
+        let Some(LiveRequest::Transfer(request)) = requests.recv().await else {
+            return None;
+        };
+        let asked = (request.from.to_string(), request.ask.clone());
+        let _ = request.reply.send(TransferAnswer::Carried);
+        Some(asked)
+    });
+    let relay = siphon_pbx_api::ClusterTransferRelay::new(node_b.state.clone());
+    let owner = siphon_pbx_core::instances::NodeId::parse("node-a").expect("a node id");
+    let ask = |leg: &str| TransferAsk {
+        leg: leg.to_owned(),
+        refer_to: "sip:203@office.test".to_owned(),
+        attended: false,
+        from_tag: Some("phone-tag".to_owned()),
+    };
+    // A Call-ID no call of A's sent is nobody's: the owner holds no such call.
+    assert_eq!(
+        relay.relay(&owner, ask("a-leg-nobody-sent")).await,
+        Err(RelayError::NoSuchCall)
+    );
+    // The leg A sent reaches A's actor, which is told who asked and what, and its answer comes back.
+    assert_eq!(
+        relay.relay(&owner, ask("hop-to-b@example.invalid")).await,
+        Ok(TransferAnswer::Carried)
+    );
+    assert_eq!(
+        actor.await.expect("the actor"),
+        Some(("node-b".to_owned(), ask("hop-to-b@example.invalid")))
+    );
+    drop(guard);
+    // A node that is not a live member cannot be asked.
+    let stranger = siphon_pbx_core::instances::NodeId::parse("node-z").expect("a node id");
+    assert!(matches!(
+        relay
+            .relay(&stranger, ask("hop-to-b@example.invalid"))
+            .await,
+        Err(RelayError::Unreachable(_))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_cluster_request_that_is_not_a_nodes_is_not_found_and_ends_nothing() {
     use siphon_pbx_core::live_call_registry::{EndReply, LiveCallRegistry};
     let test = TestDatabase::migrated().await.expect("test database");

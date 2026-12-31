@@ -10,7 +10,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use crate::control::{
     BotLeg, CallControl, CallerOrigin, HoldSource, ImsLeg, NodeLeg, OutboundLeg, PresentedCaller,
     RecordingFuture, RecordingKind, RingTarget, SourcePlacement, TeamsCaller, TeamsLeg, TeeShape,
-    VerbFuture, WhenAnswered,
+    TransferVia, VerbFuture, WhenAnswered,
 };
 use siphon_pbx_core::call_join::JoinParty;
 
@@ -228,11 +228,12 @@ impl CallControl for Reattachable {
         presented: Option<PresentedCaller>,
         survivor: CallerOrigin,
         browser_only: bool,
+        via: TransferVia,
     ) -> VerbFuture<'_> {
         let handle = self.handle();
         Box::pin(async move {
             handle
-                .accept_refer_to_aor(aor, presented, survivor, browser_only)
+                .accept_refer_to_aor(aor, presented, survivor, browser_only, via)
                 .await
         })
     }
@@ -241,17 +242,40 @@ impl CallControl for Reattachable {
         leg: NodeLeg,
         presented: Option<PresentedCaller>,
         survivor: CallerOrigin,
+        via: TransferVia,
     ) -> VerbFuture<'_> {
         let handle = self.handle();
-        Box::pin(async move { handle.accept_refer_to_node(leg, presented, survivor).await })
+        Box::pin(async move {
+            handle
+                .accept_refer_to_node(leg, presented, survivor, via)
+                .await
+        })
     }
-    fn accept_refer_out(&self, leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
+    fn accept_refer_out(
+        &self,
+        leg: OutboundLeg,
+        survivor: CallerOrigin,
+        via: TransferVia,
+    ) -> VerbFuture<'_> {
         let handle = self.handle();
-        Box::pin(async move { handle.accept_refer_out(leg, survivor).await })
+        Box::pin(async move { handle.accept_refer_out(leg, survivor, via).await })
     }
-    fn accept_refer_to_teams(&self, leg: TeamsLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
+    fn accept_refer_to_teams(
+        &self,
+        leg: TeamsLeg,
+        survivor: CallerOrigin,
+        via: TransferVia,
+    ) -> VerbFuture<'_> {
         let handle = self.handle();
-        Box::pin(async move { handle.accept_refer_to_teams(leg, survivor).await })
+        Box::pin(async move { handle.accept_refer_to_teams(leg, survivor, via).await })
+    }
+    fn accept_refer_to_report_later(&self, timeout_secs: u32) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.accept_refer_to_report_later(timeout_secs).await })
+    }
+    fn complete_refer(&self, code: u16, reason: String) -> VerbFuture<'_> {
+        let handle = self.handle();
+        Box::pin(async move { handle.complete_refer(code, reason).await })
     }
     fn detach_bot(&self) -> VerbFuture<'_> {
         let handle = self.handle();
@@ -342,6 +366,7 @@ mod tests {
             _: Option<PresentedCaller>,
             _: CallerOrigin,
             _: bool,
+            _: TransferVia,
         ) -> VerbFuture<'_> {
             Box::pin(async { Ok(()) })
         }
@@ -370,9 +395,11 @@ mod tests {
             release_party(party: JoinParty) -> VerbFuture<'_>;
             reject_refer(code: u16, reason: &'static str) -> VerbFuture<'_>;
             refer(to: String) -> VerbFuture<'_>;
-            accept_refer_to_node(leg: NodeLeg, presented: Option<PresentedCaller>, survivor: CallerOrigin) -> VerbFuture<'_>;
-            accept_refer_out(leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_>;
-            accept_refer_to_teams(leg: TeamsLeg, survivor: CallerOrigin) -> VerbFuture<'_>;
+            accept_refer_to_node(leg: NodeLeg, presented: Option<PresentedCaller>, survivor: CallerOrigin, via: TransferVia) -> VerbFuture<'_>;
+            accept_refer_out(leg: OutboundLeg, survivor: CallerOrigin, via: TransferVia) -> VerbFuture<'_>;
+            accept_refer_to_teams(leg: TeamsLeg, survivor: CallerOrigin, via: TransferVia) -> VerbFuture<'_>;
+            accept_refer_to_report_later(timeout_secs: u32) -> VerbFuture<'_>;
+            complete_refer(code: u16, reason: String) -> VerbFuture<'_>;
             detach_bot() -> VerbFuture<'_>;
             attach_tee(stream_id: String, ws_uri: String, shape: TeeShape) -> VerbFuture<'_>;
             detach_tee(stream_id: String) -> VerbFuture<'_>;

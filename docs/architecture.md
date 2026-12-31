@@ -342,11 +342,22 @@ leg to B's siphon-sip and B's controller rings the phone (`cluster` in siphon-pb
   rendered siphon-sip configuration gets an extra `listen.tcp` on `<cluster address>:5060`; a wildcard bind
   already covers it. The cluster networks join `security.trusted_cidrs`, since a node never presents a
   digest and so could never clear a score. A node with neither configured renders the file it always did.
-- **Known limits.** In-call features of a phone rung through another node land on that node's controller,
-  which holds no flow for the call: **a transfer that phone asks for is refused** (`603 Transfer Not
-  Available`), and **a pickup is served only by the node that placed the ring** (a phone registered on
-  another node finds nothing ringing to pick up). A transfer *to* an extension registered only on another
-  node is not carried out either (refused `480`). Every node needs the same master key, a cluster address
+- **A transfer the phone asks for is the calling node's to judge and carry out.** The phone's REFER lands on
+  the node that rang it, whose controller holds no flow and no directory for the call. That node accepts the
+  REFER to report on later (`202`, then a `100 Trying` NOTIFY, which buys the time a ring takes), and asks the
+  node that sent the hop over the signed node-to-node request (`/cluster/calls/live/transfer`), naming only
+  the hop leg's own Call-ID. The calling node finds the call that sent that leg, reads which extension it rang
+  there, and judges the request with the verdict of a phone of its own (an extension of the organisation, or a
+  number through the outbound flow; attended, Teams and a leg that did not answer are refused), then carries
+  it out by replacing its leg to the phone with the target (`replace_peer`, since no REFER is pending
+  there). The phone's node reports the answer on the REFER's subscription. A calling node that does not answer
+  inside 60 seconds is reported `503 Call Owner Not Answering`, one that holds no such call `481 Call Owner Has
+  No Such Call`. When the transfer lands the calling node releases its leg to the phone, so the phone's
+  subscription ends with its BYE and not a final `200` NOTIFY (the report travels on a dialog that is gone). A
+  REFER from the far end of a call-out hop (a carrier) is still refused `603 Transfer Not Available`, and a
+  call placed through the API registers none of its legs, so no phone's transfer is relayed for it.
+- **Known limits.** **A pickup is served only by the node that placed the ring** (a phone registered on
+  another node finds nothing ringing to pick up). Every node needs the same master key, a cluster address
   (`SIPHON_PBX_CLUSTER_ADDRESS`) and the cluster network (`SIPHON_PBX_CLUSTER_NETWORK`).
 
 ### Several nodes on one database: a call out from the node that registers the trunk

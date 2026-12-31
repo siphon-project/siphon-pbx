@@ -34,6 +34,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A phone rung through another node can transfer the call.** Its REFER was refused `603` by the node that
+  rang it, which holds no flow for the call. That node now accepts it (`202`, `100 Trying`) and asks the node
+  that owns the call, which judges it as it would a phone of its own and carries it out; the answer is reported
+  to the phone, and an owner that does not answer in time is reported `503 Call Owner Not Answering`. The
+  final `200` NOTIFY of a transfer that lands is not sent, because the owner releases the phone's leg at once.
+  A transfer from a carrier's call-out hop is still refused. No migration.
 - **A warm transfer or a placed call to an extension registered only from a browser now connects.** It failed at
   once before, because the leg was offered a desk phone's media and a browser's leg could not be joined to the
   caller. The consult or placed leg is now offered the browser's own media (DTLS-SRTP, ICE, Opus), and the caller
