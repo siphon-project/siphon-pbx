@@ -23,11 +23,21 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **siphon-sip 1.32.0.** A bridge that joins a browser's leg into the other leg's relay (siphon-rtp `join_leg`)
+  is formed in place, with no re-INVITE to either party, where 1.27.0 to 1.31.0 refused it. A join the engine
+  refuses (`join_leg_refused`) fails the transfer with the engine's reason in the log and the legs as they were; a
+  joined pair the engine parts (`join_error`) ends the call instead of leaving two silent legs up.
 - **siphon-rtp 1.15.0.** Adds joining a browser's leg into another call's relay in place (`join_leg`), DTLS on
   both legs included, with recordings, DTMF blocks, tees, SIPREC and captures carried across the join, and fixes
   a re-offer of a call the engine answered itself, a prompt or DTMF burst cutting the other party out of
-  recordings, and two crossed joins both answering busy. siphon-pbx still refuses a warm transfer or placed call
-  to a browser-only extension until siphon-sip joins browser legs.
+  recordings, and two crossed joins both answering busy.
+
+### Fixed
+
+- **A warm transfer or a placed call to an extension registered only from a browser now connects.** It failed at
+  once before, because the leg was offered a desk phone's media and a browser's leg could not be joined to the
+  caller. The consult or placed leg is now offered the browser's own media (DTLS-SRTP, ICE, Opus), and the caller
+  is joined to the browser once it answers.
 
 ## [1.0.20] - 2026-12-31
 

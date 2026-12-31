@@ -1105,11 +1105,33 @@ pub(crate) fn verb_error(error: ControlError) -> VerbError {
                 VerbError::Gone
             }
         }
-        ControlError::Command { code, message, .. } => VerbError::Refused {
-            code: format!("{code:?}"),
+        ControlError::Command {
+            code,
             message,
+            details,
+            ..
+        } => VerbError::Refused {
+            code: format!("{code:?}"),
+            message: with_refusal_details(message, details.as_ref()),
         },
         other => VerbError::Connection(other.to_string()),
+    }
+}
+
+/// A refusal's message with the machine-readable `reason` and engine `token` siphon-sip 1.32.0 sends beside it
+/// (`join_leg_refused`, `join-leg-...`), so the log of a bridge the media engine would not join says which
+/// refusal it was. A refusal with no details keeps its message as it was.
+fn with_refusal_details(message: String, details: Option<&serde_json::Value>) -> String {
+    let field = |name: &str| {
+        details
+            .and_then(|details| details.get(name))
+            .and_then(serde_json::Value::as_str)
+    };
+    match (field("reason"), field("token")) {
+        (None, None) => message,
+        (Some(reason), None) => format!("{message} (reason {reason})"),
+        (None, Some(token)) => format!("{message} (engine token {token})"),
+        (Some(reason), Some(token)) => format!("{message} (reason {reason}, engine token {token})"),
     }
 }
 
@@ -1556,12 +1578,46 @@ pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
             Some(failed) => Some(CallInput::BridgeFailed {
                 stage: failed.stage.as_str().to_owned(),
                 code: failed.code,
+                // Not a typed field of the SDK's payload: a bridging dial the media engine would not join
+                // reports `join_leg_refused: <engine token>` here (siphon-sip 1.32.0).
+                reason: event
+                    .payload
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
             }),
             None => {
                 tracing::error!(
                     channel,
                     "a bridge failed and its payload could not be read, so a transfer waiting on it \
                      would hear nothing"
+                );
+                None
+            }
+        },
+        // **A joined pair the engine parted** (siphon-sip 1.32.0) leaves both legs answered with no audio, so it
+        // is carried to the call, which ends. Any other reason is a bridge somebody asked to part, which this
+        // PBX never does (it has no `unbridge`), so it changes nothing here.
+        SipEvent::ChannelUnbridged => match event.channel_unbridged() {
+            Some(parted) if matches!(parted.reason.as_str(), "join_error" | "join_ended") => {
+                Some(CallInput::BridgeParted {
+                    reason: parted.reason,
+                    peer_sip_call_id: parted.peer_sip_call_id,
+                })
+            }
+            Some(parted) => {
+                tracing::debug!(
+                    channel,
+                    reason = parted.reason,
+                    "a bridge was parted on a leg this call holds nothing against"
+                );
+                None
+            }
+            None => {
+                tracing::error!(
+                    channel,
+                    "a bridge was parted and its payload could not be read, so a joined call the engine parted \
+                     would be left up with no audio"
                 );
                 None
             }
@@ -3695,6 +3751,28 @@ mod tests {
         );
     }
 
+    /// A bridge the media engine would not join (siphon-sip 1.32.0) names its reason and the engine's own token in the
+    /// message, so the error the call logs says which refusal it was; a refusal with no details is unchanged.
+    #[test]
+    fn a_refused_join_names_its_reason_and_the_engines_token() {
+        let refused = verb_error(ControlError::command_with_details(
+            ControlErrorCode::InvalidState,
+            "the media engine refused to join the leg".to_owned(),
+            serde_json::json!({
+                "reason": "join_leg_refused",
+                "token": "join-leg-codec-mismatch",
+                "channel": "ch-1",
+                "sip_call_id": "abc",
+            }),
+        ));
+        let VerbError::Refused { code, message } = refused else {
+            panic!("expected a refusal");
+        };
+        assert_eq!(code, "InvalidState");
+        assert!(message.contains("join_leg_refused"), "{message}");
+        assert!(message.contains("join-leg-codec-mismatch"), "{message}");
+    }
+
     /// **The refusal a retry could get past is the one the client really sends.**
     ///
     /// `VerbError::is_a_state_a_retry_could_get_past` carries one spelling of a value this crate does not
@@ -4298,6 +4376,24 @@ mod tests {
             Some(CallInput::BridgeFailed {
                 stage: "offering_anchor".to_owned(),
                 code: Some(401),
+                reason: None,
+            })
+        );
+        // A bridging dial the media engine would not join says so, and it is carried as said.
+        let refused = event(
+            "BridgeFailed",
+            serde_json::json!({
+                "stage": "setup",
+                "reason": "join_leg_refused: join-leg-codec-mismatch",
+                "peer_sip_call_id": "peer@example.invalid",
+            }),
+        );
+        assert_eq!(
+            input_for(&refused, "channel-1"),
+            Some(CallInput::BridgeFailed {
+                stage: "setup".to_owned(),
+                code: None,
+                reason: Some("join_leg_refused: join-leg-codec-mismatch".to_owned()),
             })
         );
         // A status the leg did not give is carried as none, not invented.
@@ -4310,8 +4406,44 @@ mod tests {
             Some(CallInput::BridgeFailed {
                 stage: "offering_peer".to_owned(),
                 code: None,
+                reason: None,
             })
         );
+    }
+
+    /// A joined pair the engine parted (siphon-sip 1.32.0) reaches the call, which has to end it; a bridge parted for
+    /// any other reason (nothing in this PBX asks for one) does not, so this is the join's refusal and not every
+    /// unbridge.
+    #[test]
+    fn a_joined_pair_the_engine_parted_reaches_the_call_and_another_unbridge_does_not() {
+        let kind = SipEvent::from("ChannelUnbridged");
+        assert_eq!(kind, SipEvent::ChannelUnbridged, "it is a typed variant");
+        for reason in ["join_error", "join_ended"] {
+            let parted = event(
+                "ChannelUnbridged",
+                serde_json::json!({
+                    "peer_call_id": "internal-2",
+                    "peer_sip_call_id": "peer@example.invalid",
+                    "reason": reason,
+                }),
+            );
+            assert_eq!(
+                input_for(&parted, "channel-1"),
+                Some(CallInput::BridgeParted {
+                    reason: reason.to_owned(),
+                    peer_sip_call_id: "peer@example.invalid".to_owned(),
+                })
+            );
+        }
+        let asked_for = event(
+            "ChannelUnbridged",
+            serde_json::json!({
+                "peer_call_id": "internal-2",
+                "peer_sip_call_id": "peer@example.invalid",
+                "reason": "unbridged",
+            }),
+        );
+        assert_eq!(input_for(&asked_for, "channel-1"), None);
     }
 
     /// One event of a handed-over call, as it arrives off the rail.

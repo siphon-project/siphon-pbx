@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!-- A caller a voice bot hands on to a destination whose only contact is a browser, and who stays on it.
+
+     INVITE, 200, ACK, audio, and then nothing happens on the wire to this party when the destination takes
+     the call: siphon-sip 1.32.0 joins the browser's leg into this caller's engine call in place, with no
+     re-INVITE to either party, so unlike `invite_transferred_uac.xml` there is no `recv` for one. A
+     re-INVITE arriving here would be the join having been a re-anchor, and SIPp would fail the call on the
+     unexpected request. The audio is played twice, the second time after the join has had time to happen:
+     what the browser hears of it is the one thing nothing else sends to it, and the step counts it. This
+     party ends the call itself.
+
+     **The caller offers `a=rtcp-mux`, and the join needs it.** siphon-rtp 1.15.0 refuses a `join_leg` whose
+     kept (host) leg keeps a separate RTCP port, `join-leg-rtcp-not-muxed`, so a caller that does not
+     multiplex RTCP (a desk phone or a carrier usually does not) cannot have a browser joined to it: the
+     step without the line is refused exactly so.
+
+     Needs -mi and -mp so SIPp has a media socket to play the pcap out of. -->
+<scenario name="A caller a voice bot joins to a browser">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP4 192.0.2.50
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+a=rtcp-mux
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+
+  <!-- Answered by the flow in the act of handing the caller to the bot: attaching the bot IS the answer,
+       so there is one 200 and it carries the engine's own SDP. -->
+  <recv response="200" rtd="true" />
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- Long enough for the ACK to land and the relay to have somewhere to send. -->
+  <pause milliseconds="1000" />
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <!-- The bot's turn, the consult that rings the browser and its verdict, and the join, while the first
+       playing runs out (it is 12 s long, so the second does not start over it). -->
+  <pause milliseconds="12500" />
+
+  <!-- Joined by now: this is what the browser hears of the caller. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+  <pause milliseconds="9000" />
+
+  <send retrans="500">
+    <![CDATA[
+
+BYE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 BYE
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="200" />
+
+</scenario>
