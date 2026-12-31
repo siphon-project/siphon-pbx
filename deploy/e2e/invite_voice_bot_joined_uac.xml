@@ -11,6 +11,11 @@
      what the browser hears of it is the one thing nothing else sends to it, and the step counts it. This
      party ends the call itself.
 
+     **The caller offers `a=rtcp-mux`, and the join needs it.** siphon-rtp 1.15.0 refuses a `join_leg` whose
+     kept (host) leg keeps a separate RTCP port, `join-leg-rtcp-not-muxed`, so a caller that does not
+     multiplex RTCP (a desk phone or a carrier usually does not) cannot have a browser joined to it: the
+     step without the line is refused exactly so.
+
      Needs -mi and -mp so SIPp has a media socket to play the pcap out of. -->
 <scenario name="A caller a voice bot joins to a browser">
 
@@ -36,6 +41,7 @@ c=IN IP4 192.0.2.50
 t=0 0
 m=audio [media_port] RTP/AVP 0
 a=rtpmap:0 PCMU/8000
+a=rtcp-mux
 ]]>
   </send>
 
