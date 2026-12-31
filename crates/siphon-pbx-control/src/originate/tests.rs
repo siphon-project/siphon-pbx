@@ -4764,31 +4764,27 @@ async fn a_click_to_dial_whose_every_trunk_is_at_its_limit_hangs_the_extension_u
     assert!(!matches!(record.outcome, Outcome::DialledOut { .. }));
 }
 
-/// **A call placed to an extension registered only from a browser is not made, and says why.** The desk-phone
-/// offer a placed leg carries is one a browser cannot answer, and a leg it could answer could not be joined to the
-/// number dialled afterwards, so ringing it would only ring out. The control beside it: the same extension with a
-/// desk phone on another node is placed through that node.
+/// **A call placed to an extension registered only from a browser rings it with the browser's media.** The
+/// desk-phone offer a placed leg carries is one a browser cannot answer, so the leg is offered what a browser
+/// takes, in the profile whose `answer` half (the half that shapes an originated leg) faces one. The control
+/// beside it: the same extension with a desk phone on another node is placed through that node, unchanged.
 #[tokio::test]
-async fn a_call_placed_to_an_extension_registered_only_from_a_browser_places_nothing_and_says_why()
-{
-    let harness = harness(
-        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))).registered_as(vec![
-            crate::control::RingTarget::Browser("sip:201@office.test".to_owned()),
-        ]),
-        vec![placed(vec![answered()])],
+async fn a_call_placed_to_an_extension_registered_only_from_a_browser_rings_it_with_the_browsers_media()
+ {
+    let (placement, _) =
+        an_extension_called_when_registered_as(vec![crate::control::RingTarget::Browser(
+            "sip:201@office.test".to_owned(),
+        )])
+        .await;
+    assert_eq!(
+        placement.target,
+        Target::Aor("sip:201@office.test".to_owned())
     );
-    let (record, _) = harness.run(from_extension()).await;
-    assert!(
-        harness.placer.placements().is_empty(),
-        "{:?}",
-        harness.placer.placements()
+    assert_eq!(
+        placement.profile,
+        siphon_pbx_core::siphon_sip::BROWSER_ANCHOR_PROFILE
     );
-    assert!(
-        matches!(&record.outcome, Outcome::FlowError { message, .. }
-            if message.contains("registered only from a browser")),
-        "{:?}",
-        record.outcome
-    );
+    assert!(placement.early_offer && placement.next_hop.is_none());
 
     let (remote, _) = an_extension_called_when_registered_as(vec![
         crate::control::RingTarget::Browser("sip:201@office.test".to_owned()),
@@ -4798,6 +4794,55 @@ async fn a_call_placed_to_an_extension_registered_only_from_a_browser_places_not
     assert_eq!(
         remote.target,
         Target::Uri("sip:201@office.test:5061;x-siphon-node=node-b".to_owned())
+    );
+    assert_eq!(remote.profile, siphon_pbx_core::siphon_sip::ANCHOR_PROFILE);
+}
+
+/// **A joined pair the engine parts ends a placed call.** siphon-sip 1.32.0 joins a browser's leg into the other
+/// leg's engine call, and when the engine cannot put one back on a media path of its own it parts the pair and
+/// keeps both legs up, silent. The extension's leg is hung up and the call says why. The control is the same call
+/// whose number answers and then hangs up, which is dialled out and not a flow error.
+#[tokio::test]
+async fn a_joined_pair_the_engine_parts_hangs_a_placed_call_up_and_says_why() {
+    let script = |heard: Heard| Script::Placed {
+        first: vec![answered()],
+        on_hangup: vec![ended("bye", None)],
+        on_dial_out: vec![heard],
+        report: None,
+    };
+    let parted = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
+        vec![script(Heard::Input(CallInput::BridgeParted {
+            reason: "join_error".to_owned(),
+            peer_sip_call_id: "number-leg".to_owned(),
+        }))],
+    );
+    let (record, _) = parted.run(from_extension()).await;
+    assert!(
+        parted.placer.verbs().contains(&Verb::Hangup),
+        "{:?}",
+        parted.placer.verbs()
+    );
+    assert!(
+        matches!(&record.outcome, Outcome::FlowError { message, .. }
+            if message.contains("join_error")),
+        "{:?}",
+        record.outcome
+    );
+
+    let ordinary = harness(
+        FakeResolver::new(Some(outbound(&[FIRST_TRUNK]))),
+        vec![script(Heard::Ended {
+            reason: "bye".to_owned(),
+            code: None,
+            initiator: Some(crate::actor::HangupParty::Callee),
+        })],
+    );
+    let (record, _) = ordinary.run(from_extension()).await;
+    assert!(
+        !matches!(&record.outcome, Outcome::FlowError { .. }),
+        "{:?}",
+        record.outcome
     );
 }
 

@@ -220,6 +220,19 @@ pub enum CallInput {
         stage: String,
         /// The SIP status the refusing leg answered with, when it said one.
         code: Option<u16>,
+        /// Why siphon-sip refused, in its own words, when it gave one: a bridging dial the media engine would
+        /// not join says `join_leg_refused: <engine token>` (siphon-sip 1.32.0).
+        reason: Option<String>,
+    },
+    /// **The two legs of a bridge formed by joining a browser's leg into the other leg's engine call were parted
+    /// by the engine**, which could not put one of them back on a media path of its own (`join_error`) or ended the
+    /// join for a reason siphon-sip did not know (`join_ended`; siphon-sip 1.32.0). Both legs are left answered and
+    /// carry no audio until they are ended, so the call is: nothing else will resolve it.
+    BridgeParted {
+        /// siphon-sip's own word: `join_error` or `join_ended`.
+        reason: String,
+        /// The SIP `Call-ID` of the leg that was on the other side.
+        peer_sip_call_id: String,
     },
     /// A source `record_add_source` summed into a recording of this call has come off it, and the recording goes
     /// on: a warm transfer's consult, taken off on request, because its call ended, or because its media moved
@@ -1764,10 +1777,25 @@ pub(crate) async fn run_flow(
                         calling.hold_the_rings_outcome(outcome);
                         continue;
                     }
+                    // The engine parted a joined pair, which leaves both legs up with no audio: the call is ended
+                    // as a step that could not be carried out, which hangs the caller up and, through the end of
+                    // the call, the consult.
+                    Some(CallInput::BridgeParted { reason, peer_sip_call_id }) => {
+                        tracing::error!(
+                            sip_call_id = calling.sip_call_id,
+                            peer_sip_call_id,
+                            reason,
+                            "the media engine parted a joined pair, which leaves both legs up with no audio; \
+                             ending the call"
+                        );
+                        Event::CommandFailed {
+                            reason: format!("the media engine parted the joined call ({reason})"),
+                        }
+                    }
                     // A bridge this call asked for was refused after the verb answered. A warm transfer's
                     // join and a pickup wait on one; anything else is as it was before the event was read.
-                    Some(CallInput::BridgeFailed { stage, code }) => {
-                        match calling.the_bridge_failed(&stage, code).await {
+                    Some(CallInput::BridgeFailed { stage, code, reason }) => {
+                        match calling.the_bridge_failed(&stage, code, reason.as_deref()).await {
                             Some(event) => event,
                             None => continue,
                         }
@@ -9019,16 +9047,7 @@ impl Calling<'_> {
                     .map_err(|error| {
                         format!("the destination's registration could not be read: {error}")
                     })?;
-                    // A browser alone is not rung for nothing: the bot hears at once that the transfer failed.
-                    let approach =
-                        crate::extension_reach::Approach::of(reach).map_err(|refused| {
-                            tracing::warn!(
-                                sip_call_id = self.sip_call_id,
-                                extension = extension.as_str(),
-                                "a warm transfer's consult is not placed: {refused}"
-                            );
-                            format!("extension {extension} cannot take a warm transfer: {refused}")
-                        })?;
+                    let approach = crate::extension_reach::Approach::of(reach);
                     // The phone is shown the caller it is being asked about, at the organisation's domain.
                     let shown = self.presented_caller(domain);
                     return Ok(ConsultDestination {
@@ -9441,7 +9460,21 @@ impl Calling<'_> {
 
     /// A bridge this call asked for was refused (its `BridgeFailed`): whatever was waiting on it fails, a
     /// warm transfer's join or a pickup. Anything else is not waiting on one and nothing changes.
-    async fn the_bridge_failed(&mut self, stage: &str, code: Option<u16>) -> Option<Event> {
+    ///
+    /// `reason` is siphon-sip's own word when it gave one (`join_leg_refused: <engine token>` for a bridging dial
+    /// the media engine would not join), and goes into the stage both messages quote, so what the call logs and
+    /// tells the phone says which refusal it was.
+    async fn the_bridge_failed(
+        &mut self,
+        stage: &str,
+        code: Option<u16>,
+        reason: Option<&str>,
+    ) -> Option<Event> {
+        let stage = match reason {
+            Some(reason) => format!("{stage}, {reason}"),
+            None => stage.to_owned(),
+        };
+        let stage = stage.as_str();
         if let Some(event) = self.the_consults_bridge_failed(stage, code) {
             return Some(event);
         }
@@ -10762,11 +10795,13 @@ impl Calling<'_> {
                 Event::CallRecordingUnavailable { reason }
             }
             // Handled where it arrives, on the call's own path, so it never reaches here.
-            Some(CallInput::MediaSessionReplaced { .. } | CallInput::BridgeFailed { .. }) => {
-                Event::CommandFailed {
-                    reason: "unexpected bridge notification".to_owned(),
-                }
-            }
+            Some(
+                CallInput::MediaSessionReplaced { .. }
+                | CallInput::BridgeFailed { .. }
+                | CallInput::BridgeParted { .. },
+            ) => Event::CommandFailed {
+                reason: "unexpected bridge notification".to_owned(),
+            },
             // A bot that went away on a call that is still up leaves the caller with no media far side
             // at all, so the block takes the port it drew for a bot it could not reach.
             Some(CallInput::VoiceBotGone { reason }) => self.bot_failure(&reason),
@@ -21565,6 +21600,7 @@ pub(crate) mod tests {
                     CallInput::BridgeFailed {
                         stage: "offering_anchor".to_owned(),
                         code: Some(401),
+                        reason: None,
                     },
                 ],
                 ..Plan::default()
@@ -34671,49 +34707,39 @@ pub(crate) mod tests {
         assert!(both.next_hop.is_none() && both.headers.is_empty());
     }
 
-    /// **A bot's warm transfer to an extension registered only from a browser places no consult and fails at
-    /// once, saying why.** The consult's desk-phone offer is one a browser cannot answer, so it rang until its
-    /// timeout and the bot heard `no_answer` for a destination that was on; and a consult the browser could
-    /// answer could not be joined to the caller. The control is the same transfer with the extension's phone
-    /// registered here, which is consulted.
+    /// **A bot's warm transfer to an extension registered only from a browser places its consult with the
+    /// browser's media.** The consult's desk-phone offer was one a browser cannot answer, and a browser's leg
+    /// could not be joined to the caller, so the transfer failed at once; siphon-sip 1.32.0 joins it in place.
+    /// The leg is shaped by its profile's `answer` half, so the profile is the bot's browser one, with the
+    /// signed hop and a node's plain profile left to a phone on another node. The control is the same transfer
+    /// with the extension's phone registered here, which keeps the desk phone's profile.
     #[tokio::test(start_paused = true)]
-    async fn a_warm_transfer_to_an_extension_registered_only_from_a_browser_places_no_consult_and_fails_at_once()
+    async fn a_warm_transfer_to_an_extension_registered_only_from_a_browser_consults_it_with_the_browsers_media()
      {
-        let (after_bot, answer) = bot_transferring(named("manager"), TransferMode::Warm);
-        let finished = run_call_with(
+        let (browser, legs) = the_consult_to_an_extension_registered_as(
             FakeResolver::new(Lookup::Live(conversation_flow()))
                 .with_registered_browser_aor("sip:204@office.test"),
-            handover(Some(NUMBER)),
-            Plan {
-                voice_bots: vec![(BOT_ID, BOT)],
-                after_bot,
-                transfer_settings: destinations_holding(
-                    false,
-                    siphon_pbx_flow::hold::HoldAudio::Prompt {
-                        prompt: PromptId::from("hold"),
-                    },
-                ),
-                ..Plan::default()
-            },
-            FakeHistory::default(),
         )
         .await;
-        assert!(
-            finished.consult_placements.is_empty(),
-            "{:?}",
-            finished.consult_placements
+        assert_eq!(
+            browser.target,
+            crate::originate::Target::Aor("sip:204@office.test".to_owned())
         );
-        match answer.await.expect("the bot was answered") {
-            TransferAnswer::Settled { verdict, reason } => {
-                assert_eq!(verdict, TransferVerdict::Failed);
-                let reason = reason.unwrap_or_default();
-                assert!(
-                    reason.contains("registered only from a browser"),
-                    "{reason}"
-                );
-            }
-            other => panic!("expected a verdict, got {other:?}"),
-        }
+        assert_eq!(
+            browser.profile,
+            siphon_pbx_core::siphon_sip::browser_voice_bot_profile_name(BotMedia::EngineTurns)
+        );
+        assert!(browser.early_offer);
+        assert!(browser.next_hop.is_none() && browser.headers.is_empty());
+        assert!(browser.ws_uri.is_some(), "the consult is still the bot's");
+        assert_eq!(
+            legs,
+            vec![(
+                Some("204".to_owned()),
+                Some("sip:204@office.test".to_owned())
+            )],
+            "the record names the extension and the address it was rung at"
+        );
 
         let (phone, _) = the_consult_to_an_extension_registered_as(
             FakeResolver::new(Lookup::Live(conversation_flow()))
@@ -34723,6 +34749,10 @@ pub(crate) mod tests {
         assert_eq!(
             phone.target,
             crate::originate::Target::Aor("sip:204@office.test".to_owned())
+        );
+        assert_eq!(
+            phone.profile,
+            siphon_pbx_core::siphon_sip::voice_bot_profile_name(BotMedia::EngineTurns, true)
         );
     }
 
@@ -35130,6 +35160,7 @@ pub(crate) mod tests {
                 CallInput::BridgeFailed {
                     stage: "offering_anchor".to_owned(),
                     code: Some(401),
+                    reason: None,
                 },
                 CallInput::VoiceReported {
                     report: VoiceReport::Finished,
@@ -35253,6 +35284,60 @@ pub(crate) mod tests {
             finished.verbs
         );
         assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// **A joined pair the engine parts leaves nobody driving two silent legs, so the call is ended.** siphon-sip
+    /// 1.32.0 joins a browser's leg into the other leg's engine call, and when the engine cannot put one of them
+    /// back on a media path of its own it parts the pair (`ChannelUnbridged`, `join_error`) and keeps both legs
+    /// up. The caller is hung up and the consult with it. The control is the same joined call with nothing parted,
+    /// which carries on until its own end and hangs the caller up only then.
+    #[tokio::test(start_paused = true)]
+    async fn a_joined_pair_the_engine_parts_ends_the_call_with_the_consult_hung_up() {
+        use crate::consult::ConsultInput;
+        let parted = || CallInput::BridgeParted {
+            reason: "join_error".to_owned(),
+            peer_sip_call_id: "consult-sip-call".to_owned(),
+        };
+        let (finished, _) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
+                parted(),
+            ],
+            Plan::default(),
+        )
+        .await;
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Hangup)),
+            "the caller is hung up: {:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.consult_verbs, vec!["detach_bot", "hangup"]);
+
+        // The control: joined and not parted, the caller is not hung up by the PBX before the other side ends it.
+        let (joined, _) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
+                CallInput::Ended {
+                    reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
+                },
+            ],
+            Plan::default(),
+        )
+        .await;
+        assert!(
+            !joined.verbs.iter().any(|verb| matches!(verb, Verb::Hangup)),
+            "a joined call nobody parted is not hung up by the PBX: {:?}",
+            joined.verbs
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -36203,6 +36288,7 @@ pub(crate) mod tests {
                 CallInput::BridgeFailed {
                     stage: "offering_anchor".to_owned(),
                     code: Some(401),
+                    reason: None,
                 },
                 the_consult_ends_the_call(),
             ],

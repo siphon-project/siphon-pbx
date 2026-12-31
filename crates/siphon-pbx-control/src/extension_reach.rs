@@ -7,18 +7,25 @@
 //! node's siphon-sip with the signed hop ([`NodeLeg`]), and that node rings its own binding with the media it
 //! needs (a phone's or a browser's).
 //!
-//! **An extension registered only from browsers is not placed at all** ([`ExtensionReach::BrowserOnly`]). A
-//! desk-phone offer is one a browser cannot answer, so it would ring until its timeout for nothing; and a leg
-//! offered the browser's own media could be answered but not joined to the caller afterwards, because the bridge
-//! re-anchors the leg and siphon-sip cannot yet do that with a browser's DTLS association kept (it refuses such a
-//! bridge, `webrtc_peer_reanchor_unsupported`). So the caller is told at once that the destination cannot be
-//! reached this way. A desk phone of the same extension on another node is still reached through that node.
+//! **An extension registered only from browsers is placed with a browser's media** ([`ExtensionReach::BrowserOnly`]).
+//! A desk-phone offer is one a browser cannot answer, so the leg is offered what a browser takes instead:
+//! DTLS-SRTP over ICE and Opus. A leg this PBX originates is shaped by the **`answer` half** of its profile
+//! (siphon-sip makes the offer the INVITE carries from it, `originate_engine_offer::make_engine_offer`), so the
+//! profile is one whose `answer` half faces a browser, [`BROWSER_ANCHOR_PROFILE`] and its voice-bot twins. The
+//! `to_browser` family faces its browser on the `offer` half, which is the dialled party of a ring, and is
+//! not what an originated leg reads. Joined to the caller afterwards, the leg is not re-anchored: siphon-sip
+//! 1.32.0 joins a browser's leg into the other leg's engine call in place (siphon-rtp `join_leg`), where
+//! 1.27.0 to 1.31.0 refused such a bridge (`webrtc_peer_reanchor_unsupported`) and this PBX did not place the
+//! leg at all. A desk phone of the same extension on another node is still reached through that node.
 //!
 //! One decision, read from the one registrar answer a ring and a transfer read, so the ways in cannot disagree
 //! about where an extension is.
 
 use siphon_pbx_core::TenantId;
-use siphon_pbx_core::siphon_sip::{ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, voice_bot_profile_name};
+use siphon_pbx_core::siphon_sip::{
+    ANCHOR_PROFILE, BROWSER_ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, browser_voice_bot_profile_name,
+    voice_bot_profile_name,
+};
 use siphon_pbx_core::voice_bot_media::BotMedia;
 
 use crate::control::{CallerOrigin, NodeLeg, RingTarget};
@@ -33,20 +40,9 @@ pub enum ExtensionReach {
     Here { aor: String },
     /// Registered only on another node: rung through that node.
     Node(NodeLeg),
-    /// Registered on this node from browsers only, and on no other node: not placed (see the module).
+    /// Registered on this node from browsers only, and on no other node: rung at `aor` with a browser's media
+    /// (see the module).
     BrowserOnly { aor: String },
-}
-
-/// Why a leg to an extension is not placed: its only contacts are browsers (see the module).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BrowserOnly;
-
-impl std::fmt::Display for BrowserOnly {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(
-            "the extension is registered only from a browser, which a call placed by the PBX cannot be joined to yet",
-        )
-    }
 }
 
 /// Where `extension`'s phones are reached from this node. A phone registered here is reached here, as a ring
@@ -63,7 +59,7 @@ pub async fn reach_extension(
 }
 
 /// [`reach_extension`] over the targets the registrar answered: a phone here first, then a phone on another node,
-/// then a browser here (which is not placed), and an extension registered nowhere at its domain's address.
+/// then a browser here, and an extension registered nowhere at its domain's address.
 fn reach_of(targets: &[RingTarget], extension: &str, domain: &str) -> ExtensionReach {
     let phone_here = targets.iter().find_map(|target| match target {
         RingTarget::Aor(aor) => Some(aor.clone()),
@@ -117,13 +113,22 @@ pub struct Approach {
 enum Kind {
     Phone,
     Node,
+    Browser,
 }
 
 impl Approach {
-    /// How to place a leg to an extension found at `reach`, or [`BrowserOnly`] when it is not placed.
-    pub fn of(reach: ExtensionReach) -> Result<Self, BrowserOnly> {
-        Ok(match reach {
-            ExtensionReach::BrowserOnly { .. } => return Err(BrowserOnly),
+    /// How to place a leg to an extension found at `reach`.
+    pub fn of(reach: ExtensionReach) -> Self {
+        match reach {
+            ExtensionReach::BrowserOnly { aor } => Self {
+                target: Target::Aor(aor.clone()),
+                aor,
+                next_hop: None,
+                headers: Vec::new(),
+                contact_host: None,
+                early_offer: true,
+                kind: Kind::Browser,
+            },
             ExtensionReach::Here { aor } => Self {
                 target: Target::Aor(aor.clone()),
                 aor,
@@ -145,15 +150,17 @@ impl Approach {
                 early_offer: true,
                 kind: Kind::Node,
             },
-        })
+        }
     }
 
-    /// The media profile of a bot's consult leg: a desk phone's, or the plain one a node's engine is faced with
-    /// (a known peer that signals the address its media leaves).
+    /// The media profile of a bot's consult leg: a desk phone's, the plain one a node's engine is faced with
+    /// (a known peer that signals the address its media leaves), or the one that faces a browser on the half
+    /// that shapes an originated leg.
     pub fn consult_profile(&self, media: BotMedia) -> &'static str {
         match self.kind {
             Kind::Phone => voice_bot_profile_name(media, true),
             Kind::Node => voice_bot_profile_name(media, false),
+            Kind::Browser => browser_voice_bot_profile_name(media),
         }
     }
 
@@ -162,6 +169,7 @@ impl Approach {
         match self.kind {
             Kind::Phone => PHONE_ANCHOR_PROFILE,
             Kind::Node => ANCHOR_PROFILE,
+            Kind::Browser => BROWSER_ANCHOR_PROFILE,
         }
     }
 
@@ -170,6 +178,7 @@ impl Approach {
         match self.kind {
             Kind::Phone => CallerOrigin::RegisteredPhone,
             Kind::Node => CallerOrigin::ClusterNode,
+            Kind::Browser => CallerOrigin::RegisteredBrowser,
         }
     }
 }
@@ -177,7 +186,10 @@ impl Approach {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use siphon_pbx_core::siphon_sip::{PHONE_VOICE_BOT_PROFILE, VOICE_BOT_PROFILE};
+    use siphon_pbx_core::siphon_sip::{
+        BROWSER_VOICE_BOT_BOT_TURNS_PROFILE, BROWSER_VOICE_BOT_PROFILE,
+        BROWSER_VOICE_BOT_RAW_PROFILE, PHONE_VOICE_BOT_PROFILE, VOICE_BOT_PROFILE,
+    };
 
     fn node_leg() -> NodeLeg {
         NodeLeg::new(
@@ -193,7 +205,7 @@ mod tests {
     fn an_extension_registered_only_on_another_node_is_reached_through_it() {
         let reach = reach_of(&[RingTarget::Node(node_leg())], "202", "office.test");
         assert_eq!(reach, ExtensionReach::Node(node_leg()));
-        let approach = Approach::of(reach).expect("a phone on another node is placed");
+        let approach = Approach::of(reach);
         assert_eq!(approach.target, Target::Uri(node_leg().uri));
         assert_eq!(approach.aor, "sip:202@office.test:5061");
         assert_eq!(
@@ -221,7 +233,7 @@ mod tests {
             "202",
             "office.test",
         );
-        let approach = Approach::of(reach).expect("a desk phone here is placed");
+        let approach = Approach::of(reach);
         assert_eq!(
             approach.target,
             Target::Aor("sip:202@office.test:5061".to_owned())
@@ -264,11 +276,12 @@ mod tests {
         assert!(matches!(reach, ExtensionReach::Here { .. }), "{reach:?}");
     }
 
-    /// A browser cannot answer the desk-phone offer a placed leg carries, and a leg it could answer could not be
-    /// joined to the caller (see the module), so a browser alone is not placed at all: the caller is told so at
-    /// once instead of ringing it for nothing.
+    /// A browser cannot answer the desk-phone offer a placed leg carries, so one registered only from a browser is
+    /// placed with the browser's own media, in the profile whose `answer` half (the half that shapes an originated
+    /// leg) faces a browser. The same extension reached as a phone keeps the desk phone's profiles, which is what
+    /// makes this a choice and not a rename.
     #[test]
-    fn an_extension_registered_here_only_from_a_browser_is_not_placed() {
+    fn an_extension_registered_here_only_from_a_browser_is_placed_with_the_browsers_media() {
         let reach = reach_of(
             &[RingTarget::Browser("sip:203@office.test".to_owned())],
             "203",
@@ -280,10 +293,52 @@ mod tests {
                 aor: "sip:203@office.test".to_owned(),
             }
         );
-        assert_eq!(Approach::of(reach), Err(BrowserOnly));
+        let approach = Approach::of(reach);
+        assert_eq!(
+            approach.target,
+            Target::Aor("sip:203@office.test".to_owned())
+        );
+        assert_eq!(approach.aor, "sip:203@office.test");
+        assert!(approach.next_hop.is_none());
+        assert!(approach.headers.is_empty());
+        assert!(approach.contact_host.is_none());
+        assert!(
+            approach.early_offer,
+            "a browser is offered early as every registered extension is"
+        );
+        assert_eq!(approach.origin(), CallerOrigin::RegisteredBrowser);
+        assert_eq!(approach.anchor_profile(), BROWSER_ANCHOR_PROFILE);
+        for (media, expected) in [
+            (BotMedia::EngineTurns, BROWSER_VOICE_BOT_PROFILE),
+            (BotMedia::BotTurns, BROWSER_VOICE_BOT_BOT_TURNS_PROFILE),
+            (BotMedia::Raw, BROWSER_VOICE_BOT_RAW_PROFILE),
+        ] {
+            assert_eq!(approach.consult_profile(media), expected);
+        }
     }
 
-    /// The positive control beside the refusal above: the same extension with a desk phone on another node is
+    /// The positive control beside the one above: a phone is not given the browser's media, so the choice follows
+    /// where the extension is registered.
+    #[test]
+    fn a_phone_is_not_given_the_browsers_media_and_a_browser_is_not_given_the_phones() {
+        let phone = Approach::of(reach_of(
+            &[RingTarget::Aor("sip:202@office.test:5061".to_owned())],
+            "202",
+            "office.test",
+        ));
+        let browser = Approach::of(reach_of(
+            &[RingTarget::Browser("sip:203@office.test".to_owned())],
+            "203",
+            "office.test",
+        ));
+        assert_ne!(phone.anchor_profile(), browser.anchor_profile());
+        assert_ne!(phone.origin(), browser.origin());
+        for media in [BotMedia::EngineTurns, BotMedia::BotTurns, BotMedia::Raw] {
+            assert_ne!(phone.consult_profile(media), browser.consult_profile(media));
+        }
+    }
+
+    /// The same extension with a desk phone on another node is
     /// reached through that node, because the phone there can answer.
     #[test]
     fn an_extension_with_a_browser_here_and_a_phone_on_another_node_is_reached_through_that_node() {
@@ -299,7 +354,7 @@ mod tests {
         ] {
             let reach = reach_of(&targets, "203", "office.test");
             assert_eq!(reach, ExtensionReach::Node(node_leg()));
-            let approach = Approach::of(reach).expect("a phone on another node is placed");
+            let approach = Approach::of(reach);
             assert_eq!(approach.origin(), CallerOrigin::ClusterNode);
         }
     }

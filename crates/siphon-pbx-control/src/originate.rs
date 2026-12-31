@@ -1794,17 +1794,7 @@ impl Run<'_> {
                 )));
             }
         };
-        // A browser alone is not rung for nothing: the call placed to it ends at once, saying why.
-        let approach = match crate::extension_reach::Approach::of(reach) {
-            Ok(approach) => approach,
-            Err(refused) => {
-                tracing::warn!(
-                    extension,
-                    "a call placed to an extension is not made: {refused}"
-                );
-                return Err(Ending::failed(format!("extension {extension}: {refused}")));
-            }
-        };
+        let approach = crate::extension_reach::Approach::of(reach);
         let channel = self.next_channel();
         // The phone is shown the number it is about to be put through to, at the organisation's own domain,
         // so its display and its call log name the party rather than this PBX.
@@ -1958,6 +1948,28 @@ impl Run<'_> {
                             code,
                         },
                         final_code: Some(code),
+                    });
+                    hang_up(placed.control.as_ref(), channel).await;
+                }
+                // The engine parted the joined pair: both legs are up with no audio, so the call is ended.
+                Heard::Input(CallInput::BridgeParted {
+                    reason: parted,
+                    peer_sip_call_id,
+                }) => {
+                    tracing::error!(
+                        sip_call_id = self.sip_call_id,
+                        peer_sip_call_id,
+                        reason = parted,
+                        "the media engine parted a joined pair, which leaves both legs up with no audio; \
+                         ending the call"
+                    );
+                    self.note(format!(
+                        "the media engine parted the joined call ({parted}); hanging up"
+                    ));
+                    outside_failure.get_or_insert_with(|| {
+                        Ending::failed(format!(
+                            "the media engine parted the joined call ({parted})"
+                        ))
                     });
                     hang_up(placed.control.as_ref(), channel).await;
                 }
