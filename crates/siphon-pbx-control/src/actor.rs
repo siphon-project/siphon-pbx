@@ -21188,7 +21188,59 @@ pub(crate) mod tests {
         }
     }
 
-    #[allow(clippy::too_many_lines)] // the one harness every actor test builds its call's services in
+    /// The ringing calls of the organisation, each a task standing in for an actor of its own.
+    async fn stand_in_for_ringing_calls(
+        plan: &Plan,
+        ringing: &Arc<crate::ringing::RingingCalls>,
+        sender: &mpsc::Sender<CallInput>,
+        pickups_asked: &Arc<Mutex<Vec<(ExtensionId, String)>>>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut standing_in = Vec::new();
+        for extension in &plan.ringing_elsewhere {
+            let (inputs, mut their_mailbox) = mpsc::channel(4);
+            ringing
+                .ringing(
+                    &TenantId::new(TENANT),
+                    vec![ExtensionId::from(*extension)],
+                    inputs,
+                )
+                .await;
+            let asked = Arc::clone(pickups_asked);
+            let refuse = plan.pickups_refuse;
+            // The picking call's own mailbox, so a pickup that lands can be ended the way the wire ends
+            // one. A picked-up call is bridged, and a bridged pair behaves like one call: the party that
+            // was picked up hanging up takes this leg with it (`on_peer_hangup: "hangup"`). That is the
+            // only thing that ends such a call on this side — the flow has parked at `Connected` — so
+            // without it the test would wait for ever on a call that is working.
+            let ends = sender.clone();
+            standing_in.push(tokio::spawn(async move {
+                while let Some(input) = their_mailbox.recv().await {
+                    if let CallInput::PickUpByAnotherPhone {
+                        by,
+                        channel,
+                        answer,
+                    } = input
+                    {
+                        asked
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push((by, channel));
+                        let outcome = match refuse {
+                            Some(reason) => Err(reason.to_owned()),
+                            None => Ok(()),
+                        };
+                        let taken = outcome.is_ok();
+                        answer.send(outcome).await;
+                        if taken {
+                            let _ = ends.send(a_bye(None)).await;
+                        }
+                    }
+                }
+            }));
+        }
+        standing_in
+    }
+
     async fn run_call_with(
         mut resolver: FakeResolver,
         handover: Handover,
@@ -21250,49 +21302,8 @@ pub(crate) mod tests {
         // exactly the seam the live path uses, so a test driving it exercises the mailbox round trip
         // rather than reaching past it.
         let pickups_asked = Arc::new(Mutex::new(Vec::new()));
-        let mut standing_in = Vec::new();
-        for extension in &plan.ringing_elsewhere {
-            let (inputs, mut their_mailbox) = mpsc::channel(4);
-            ringing
-                .ringing(
-                    &TenantId::new(TENANT),
-                    vec![ExtensionId::from(*extension)],
-                    inputs,
-                )
-                .await;
-            let asked = Arc::clone(&pickups_asked);
-            let refuse = plan.pickups_refuse;
-            // The picking call's own mailbox, so a pickup that lands can be ended the way the wire ends
-            // one. A picked-up call is bridged, and a bridged pair behaves like one call: the party that
-            // was picked up hanging up takes this leg with it (`on_peer_hangup: "hangup"`). That is the
-            // only thing that ends such a call on this side — the flow has parked at `Connected` — so
-            // without it the test would wait for ever on a call that is working.
-            let ends = sender.clone();
-            standing_in.push(tokio::spawn(async move {
-                while let Some(input) = their_mailbox.recv().await {
-                    if let CallInput::PickUpByAnotherPhone {
-                        by,
-                        channel,
-                        answer,
-                    } = input
-                    {
-                        asked
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push((by, channel));
-                        let outcome = match refuse {
-                            Some(reason) => Err(reason.to_owned()),
-                            None => Ok(()),
-                        };
-                        let taken = outcome.is_ok();
-                        answer.send(outcome).await;
-                        if taken {
-                            let _ = ends.send(a_bye(None)).await;
-                        }
-                    }
-                }
-            }));
-        }
+        let standing_in =
+            stand_in_for_ringing_calls(&plan, &ringing, &sender, &pickups_asked).await;
         let placements = Arc::new(Mutex::new(Vec::new()));
         let leg_verbs = Arc::new(Mutex::new(Vec::new()));
         let consult_briefs = Arc::new(Mutex::new(Vec::new()));
