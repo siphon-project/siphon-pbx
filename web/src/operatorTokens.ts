@@ -119,11 +119,17 @@ export const OPERATOR_SCOPES: { scope: OperatorTokenScope; label: string; opens:
     opens:
       "Read which agents are logged in to an organisation's queues, and log them in and out. It decides who is offered callers and changes nothing else of a queue. No other scope implies it.",
   },
+  {
+    scope: "calls:history",
+    label: "Call history",
+    opens:
+      "Read what happened to one call of an organisation, while it is up and after it: who was rung, which queue held the caller, which bot took them, and how each ended. It names callers and colleagues, so no other scope implies it.",
+  },
 ];
 
 /** What no operator token can do, whatever its scopes: said on the page so nobody issues one hoping it might. */
 export const NEVER_WITH_A_TOKEN =
-  "No token can enter an organisation, read its calls (its call detail records, which hold no audio or words, are the one thing with a scope), recordings, transcripts or voicemail, change the mail server, the brand or the operators, reach the System view or the captures, or issue another token. A token reaches an organisation's secrets only through a secret scope, and only the ones listed above (trunk passwords, extension credentials); every other secret stays out of reach.";
+  "No token can enter an organisation, read its calls (its call detail records and the history of one call, which hold no audio or words, are the only things with a scope), recordings, transcripts or voicemail, change the mail server, the brand or the operators, reach the System view or the captures, or issue another token. A token reaches an organisation's secrets only through a secret scope, and only the ones listed above (trunk passwords, extension credentials); every other secret stays out of reach.";
 
 /** Whether a token still works at `now`, in milliseconds. A revoked or expired one stays listed. */
 export function tokenState(

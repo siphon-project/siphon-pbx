@@ -1790,6 +1790,10 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.has_extension(extension)
     }
 
+    fn extension_name(&self, extension: &ExtensionId) -> Option<&str> {
+        self.inner.extension_name(extension)
+    }
+
     fn extension_state(&self, extension: &ExtensionId) -> ExtensionState {
         // Do-not-disturb is the directory's setting and overrides what the phone would do.
         if self.inner.extension_do_not_disturb(extension) {

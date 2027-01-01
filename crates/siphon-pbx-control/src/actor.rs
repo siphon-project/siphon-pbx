@@ -1598,6 +1598,7 @@ pub(crate) async fn run_flow(
             .filter_map(|node| Some((node.id.clone(), node.label.clone()?)))
             .collect(),
         started_at,
+        call_id: call_id.clone(),
     };
     let (mut executor, first) = if answered_on_arrival {
         CallExecutor::start_answered(flow, info, services.clock.now(), directory.as_ref())
@@ -2815,6 +2816,8 @@ struct LiveFacts {
     /// The editor's name for each block that has one.
     labels: HashMap<siphon_pbx_flow::ids::NodeId, String>,
     started_at: jiff::Timestamp,
+    /// The id the call's record will be written under, when it was given one as the call began.
+    call_id: Option<String>,
 }
 
 impl LiveFacts {
@@ -2822,7 +2825,7 @@ impl LiveFacts {
     fn snapshot(&self, calling: &Calling<'_>, executor: &CallExecutor) -> LiveCall {
         // The last block the call entered, by its label in the editor when it has one.
         let block = executor.trace().iter().rev().find_map(|entry| {
-            let siphon_pbx_flow::executor::Step::Entered { block } = &entry.step else {
+            let siphon_pbx_flow::executor::Step::Entered { block, .. } = &entry.step else {
                 return None;
             };
             Some(
@@ -2876,6 +2879,10 @@ impl LiveFacts {
                 .voice
                 .as_ref()
                 .map(|voice| voice.bot.as_str().to_owned()),
+            call_id: self.call_id.clone(),
+            // Read from the same trace the record stores, so what is said during the call is what is said
+            // after it.
+            steps: siphon_pbx_flow::path::steps_of(executor.trace()),
         }
     }
 }
@@ -21722,6 +21729,40 @@ pub(crate) mod tests {
         assert!(seen.listed.block.is_some());
         // The steady-state leak test: every registered call is gone once its actor has returned.
         assert_eq!(finished.live_calls_left, 0);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_is_ringing_lists_the_ring_as_its_current_step_with_the_id_its_record_is_written_under()
+     {
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            ringing_call_plan("Alex"),
+            FakeHistory::default(),
+        )
+        .await;
+        let seen = finished.console_end.expect("the plan ended the call");
+        // The step the call is in: the ring of 201, begun and not over.
+        let [step] = seen.listed.steps.as_slice() else {
+            panic!("expected the one ring, got {:?}", seen.listed.steps);
+        };
+        assert_eq!(step.kind, siphon_pbx_flow::path::StepKind::Extension);
+        assert_eq!(step.extension.as_deref(), Some("201"));
+        assert_eq!(step.outcome, None);
+        assert_eq!(step.ended_at, None);
+        // What a program asks by (`call_id`) is what the record is written under, so the same call is found
+        // before and after it ends.
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(seen.listed.call_id.is_some());
+        assert_eq!(seen.listed.call_id, record.details.id);
+        // And the record's own trace reads as the same step, ended: the two readers are one source.
+        let after = siphon_pbx_flow::path::steps_of(&record.trace);
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert_eq!(after[0].kind, step.kind);
+        assert_eq!(after[0].started_at, step.started_at);
+        assert!(after[0].ended_at.is_some());
     }
 
     #[tokio::test]

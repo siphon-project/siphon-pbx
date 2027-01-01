@@ -17131,6 +17131,99 @@ for extension in "$events_agent" "$events_nobody"; do
 done
 
 fi
+if step 1 "call history: a token with calls:history reads a call that rang an extension nobody could reach and then waited in a queue, while it is up and after the caller gave up, by SIP Call-ID and by id"; then
+# What the route's own tests cannot say: the steps come from the real call actor on the real stack. The flow
+# rings an extension with no phone registered (its port is unavailable) and goes on to a queue whose one
+# member has no phone either, so the caller is held for the twenty seconds the scenario waits.
+# Numbers no step registers a phone on: "the highest plus N" can land on the number of an extension an earlier step
+# deleted, whose phone's registration outlives it, and the ring then reaches that phone and leaves by no_answer.
+history_agent_number=7951
+history_away_number=7952
+for history_number in "$history_agent_number" "$history_away_number"; do
+  api_call POST /extensions "$(jq -cn --arg number "$history_number" \
+    '{number: $number, name: ("History " + $number), voicemail: false}')" >/dev/null
+done
+history_queue="$(create_queue "History" 120 60 true "$history_agent_number")"
+[ -n "$history_queue" ] && [ "$history_queue" != null ] || fail "the history queue was not created"
+history_flow="$(publish_flow "$(jq -cn --arg extension "$history_away_number" --arg queue "$history_queue" '{
+  name: "History line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550181"]}},
+    {id: "desk", position: {x: 200, y: 0}, block: {type: "ring_extension", extension: $extension, timeout_secs: 10}},
+    {id: "line", position: {x: 400, y: 0}, block: {type: "queue", queue: $queue}},
+    {id: "gave-up", position: {x: 600, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "desk"},
+    {from: "desk", port: "no_answer", to: "line"},
+    {from: "desk", port: "busy", to: "line"},
+    {from: "desk", port: "unavailable", to: "line"},
+    {from: "line", port: "failover", to: "gave-up"}
+  ]
+}')")"
+history_token="$(api_call POST /tokens '{"name": "History reader", "scopes": ["calls:history"]}' | jq -r .token)"
+history_other_token="$(api_call POST /tokens '{"name": "Not a history reader", "scopes": ["cdrs:read"]}' | jq -r .token)"
+{ [ -n "$history_token" ] && [ "$history_token" != null ] && [ -n "$history_other_token" ] &&
+  [ "$history_other_token" != null ]; } || fail "the tokens for reading call history were not issued"
+# history_as <token> <query>: the body, then the status on a line of its own.
+history_as() {
+  curl --silent --show-error --resolve "office.test:$port:$stack_address" \
+    --header "authorization: Bearer $1" --write-out '\n%{http_code}' \
+    "http://office.test:$port/api/v1/calls/history?$2"
+}
+history_call_id="e2e-history-$run@example.invalid"
+# The control for every refusal: the same route with a token that has the scope answers 404 for a call that is
+# not there yet, so a 403 below is the scope and not the route.
+[ "$(history_as "$history_other_token" "sip_call_id=$history_call_id" | tail -n 1)" = 403 ] ||
+  fail "a token without calls:history was not refused the call history"
+[ "$(history_as "$history_token" "sip_call_id=$history_call_id" | tail -n 1)" = 404 ] ||
+  fail "a call that has not been made was not answered not found"
+cp "$here/invite_queue_waits_uac.xml" "$work/scenarios/invite_queue_waits_uac.xml"
+history_caller="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_queue_waits_uac.xml \
+  -i "$stack_address" -p 5331 -mi "$stack_address" -mp 6451 \
+  -s +15550181 -cid_str "$history_call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060")"
+history_live=""
+for _ in $(seq 20); do
+  history_reply="$(history_as "$history_token" "sip_call_id=$history_call_id")"
+  if [ "$(tail -n 1 <<<"$history_reply")" = 200 ]; then
+    history_live="$(head -n -1 <<<"$history_reply" | jq -c '{state, steps: [.steps[] | {kind, outcome}]}')"
+    [ "$history_live" = '{"state":"in_progress","steps":[{"kind":"extension","outcome":"unavailable"},{"kind":"queue","outcome":null}]}' ] && break
+  fi
+  sleep 1
+done
+if [ "$history_live" != '{"state":"in_progress","steps":[{"kind":"extension","outcome":"unavailable"},{"kind":"queue","outcome":null}]}' ]; then
+  docker logs "$history_caller" 2>&1 | tail -n 40 >&2
+  docker rm --force "$history_caller" >/dev/null 2>&1 || true
+  fail "the call in the queue was not read as an unreachable extension, then the queue it is in: '$history_live'"
+fi
+history_identifier="$(head -n -1 <<<"$history_reply" | jq -r .call_id)"
+[ -n "$history_identifier" ] && [ "$history_identifier" != null ] || fail "the live history carried no call id"
+phone_passed "$history_caller" "the caller held in the history queue left cleanly"
+docker rm --force "$history_caller" >/dev/null 2>&1 || true
+# After the call: the record is written when it ends, so poll for it, by Call-ID and by the id the live read gave.
+history_done=""
+for _ in $(seq 20); do
+  history_done="$(history_as "$history_token" "sip_call_id=$history_call_id" | head -n -1 |
+    jq -c '{state, steps: [.steps[] | {kind, outcome}]}' 2>/dev/null || true)"
+  [ "$history_done" = '{"state":"ended","steps":[{"kind":"extension","outcome":"unavailable"},{"kind":"queue","outcome":"abandoned"}]}' ] && break
+  sleep 1
+done
+[ "$history_done" = '{"state":"ended","steps":[{"kind":"extension","outcome":"unavailable"},{"kind":"queue","outcome":"abandoned"}]}' ] ||
+  fail "the finished call was not read as an unreachable extension, then an abandoned queue: '$history_done'"
+history_by_id="$(history_as "$history_token" "call_id=$history_identifier" | head -n -1 |
+  jq -c '{state, steps: [.steps[] | {kind, outcome}]}')"
+[ "$history_by_id" = "$history_done" ] ||
+  fail "the call read by its id differs from the call read by its Call-ID: '$history_by_id'"
+office_status_for DELETE "/flows/$history_flow" >/dev/null
+office_status_for DELETE "/queues/$history_queue" >/dev/null
+for history_number in "$history_agent_number" "$history_away_number"; do
+  office_status_for DELETE "/extensions/$history_number" >/dev/null
+done
+
+fi
 if step 1 "call detail records: each call reached the operator's receiver once, signed, with its disposition and the organisation's reference, a refused first delivery was retried, and a range can be sent again"; then
 # **What no unit test can prove: the record the freeze stored is the body that went over the wire, signed.** The
 # receiver (cdr_receiver.py) checks the Bearer token, the event header, the timestamp and the HMAC over the exact

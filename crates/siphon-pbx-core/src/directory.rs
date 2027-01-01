@@ -183,13 +183,15 @@ pub async fn load_with_live_states(
         .query(
             "SELECT number, outbound_caller_id, do_not_disturb, forward_always, forward_busy,
                     forward_no_answer, forward_no_answer_seconds, withhold_caller_id,
-                    reject_anonymous
+                    reject_anonymous, name
              FROM extensions WHERE tenant_id = $1::text::uuid",
             &[&tenant_param],
         )
         .await?
     {
         let extension = ExtensionId::from(row.get::<_, String>(0));
+        // What a call's history calls the phone it rang.
+        directory = directory.with_extension_name(extension.clone(), row.get::<_, String>(9));
         // The number is shown to a carrier as the organisation's own, so it is read only while it still is:
         // a flow republished without it, or a number since handed to another organisation, is no longer one
         // this extension may present, and the call then shows the trunk's own number instead.

@@ -117,11 +117,16 @@ pub enum Scope {
     /// else of a queue, and no other scope implies it.
     #[serde(rename = "queues:agents")]
     QueuesAgents,
+    /// Read what happened to one call of an organisation, while it is up and after it: who was rung, which
+    /// queue held the caller, which bot took them, and how each ended. It names callers and colleagues, so no
+    /// other scope implies it, and it changes no call.
+    #[serde(rename = "calls:history")]
+    CallsHistory,
 }
 
 impl Scope {
     /// Every scope, in the order a list shows them.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::OrganisationsRead,
         Self::OrganisationsWrite,
         Self::VoiceBotWrite,
@@ -142,6 +147,7 @@ impl Scope {
         Self::PromptsWrite,
         Self::QueuesRead,
         Self::QueuesAgents,
+        Self::CallsHistory,
     ];
 
     /// The scope as the API and the database name it.
@@ -167,6 +173,7 @@ impl Scope {
             Self::PromptsWrite => "prompts:write",
             Self::QueuesRead => "queues:read",
             Self::QueuesAgents => "queues:agents",
+            Self::CallsHistory => "calls:history",
         }
     }
 
@@ -539,7 +546,7 @@ mod tests {
     fn every_scope_this_release_issues_is_one_the_database_allows() {
         // The column's CHECK lists them; a scope added here and not there is a token that fails to be issued,
         // with a constraint violation in place of the reason.
-        let allowed = include_str!("../migrations/0168_queue_agents.sql");
+        let allowed = include_str!("../migrations/0173_calls_history_scope.sql");
         for scope in Scope::ALL {
             assert!(
                 allowed.contains(&format!("'{}'", scope.as_str())),

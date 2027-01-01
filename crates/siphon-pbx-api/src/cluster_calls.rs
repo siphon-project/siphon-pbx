@@ -24,6 +24,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::TenantId;
+use siphon_pbx_core::call_history::Lookup;
 use siphon_pbx_core::cluster_request::{self, RequestKey};
 use siphon_pbx_core::https;
 use siphon_pbx_core::instances::{self, Instance, NodeId};
@@ -38,6 +39,8 @@ use crate::AppState;
 
 /// Where a node lists the calls it carries for an organisation.
 const LIST_TARGET: &str = "/cluster/calls/live";
+/// Where a node is asked for the history of one call it carries.
+const HISTORY_TARGET: &str = "/cluster/calls/live/history";
 /// Where a node is asked to end one.
 const END_TARGET: &str = "/cluster/calls/live/end";
 /// Where a node is asked to switch a call's translation on or off.
@@ -66,6 +69,38 @@ pub struct Gathered {
     pub calls: Vec<LiveCall>,
     /// Members that did not answer.
     pub unreachable: Vec<String>,
+}
+
+/// Which call a node is asked the history of.
+#[derive(Debug, Serialize, Deserialize)]
+struct HistoryBody {
+    tenant: TenantId,
+    #[serde(default)]
+    sip_call_id: Option<String>,
+    #[serde(default)]
+    call_id: Option<String>,
+}
+
+impl HistoryBody {
+    fn of(tenant: &TenantId, lookup: &Lookup) -> Self {
+        let (sip_call_id, call_id) = match lookup {
+            Lookup::SipCallId(id) => (Some(id.clone()), None),
+            Lookup::CallId(id) => (None, Some(id.clone())),
+        };
+        Self {
+            tenant: tenant.clone(),
+            sip_call_id,
+            call_id,
+        }
+    }
+
+    fn lookup(&self) -> Option<Lookup> {
+        match (&self.sip_call_id, &self.call_id) {
+            (Some(id), None) => Some(Lookup::SipCallId(id.clone())),
+            (None, Some(id)) => Some(Lookup::CallId(id.clone())),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -606,6 +641,79 @@ pub struct TenantQuery {
     tenant: TenantId,
 }
 
+/// The call `lookup` names among `tenant`'s calls, on this node or whichever other live member carries it, with
+/// the steps it has been through; and the members that did not answer, which is why `None` may not be the
+/// whole truth.
+///
+/// A separate read from [`gather`], which leaves the steps out: a list of every call of an organisation is
+/// asked for often and a call's history only for the one call.
+pub async fn live_history(
+    state: &AppState,
+    tenant: &TenantId,
+    lookup: &Lookup,
+) -> (Option<LiveCall>, Vec<String>) {
+    if let Some(call) = state
+        .live_call_registry
+        .list(tenant)
+        .into_iter()
+        .find(|call| call.is(lookup))
+    {
+        return (Some(call), Vec::new());
+    }
+    let Some(peers) = peers(state).await else {
+        return (None, Vec::new());
+    };
+    let Ok(body) = serde_json::to_vec(&HistoryBody::of(tenant, lookup)) else {
+        return (None, Vec::new());
+    };
+    let from_others = ask_others(
+        state,
+        &peers,
+        None,
+        |_| {
+            Some(PeerRequest {
+                method: "POST",
+                target: HISTORY_TARGET.to_owned(),
+                body: body.clone(),
+            })
+        },
+        LIST_DEADLINE,
+        MAX_RESPONSE_BYTES,
+        |body| serde_json::from_slice::<Option<LiveCall>>(body).map_err(|error| error.to_string()),
+    )
+    .await;
+    // Only what the node says is the organisation's, as for the list.
+    let found = from_others
+        .answers
+        .into_iter()
+        .find_map(|(_, call)| call.filter(|call| &call.tenant == tenant && call.is(lookup)));
+    let unreachable = from_others
+        .unreachable
+        .into_iter()
+        .map(|(node, _)| node)
+        .collect();
+    (found, unreachable)
+}
+
+/// Another node asks for the history of a call this one may carry.
+pub async fn history_here(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Option<LiveCall>>, StatusCode> {
+    from_a_node(&state, &headers, "POST", HISTORY_TARGET, &body).await?;
+    let request: HistoryBody =
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let lookup = request.lookup().ok_or(StatusCode::BAD_REQUEST)?;
+    Ok(Json(
+        state
+            .live_call_registry
+            .list(&request.tenant)
+            .into_iter()
+            .find(|call| call.is(&lookup)),
+    ))
+}
+
 /// Another node asks what this one carries for an organisation.
 pub async fn list_here(
     State(state): State<AppState>,
@@ -617,7 +725,16 @@ pub async fn list_here(
         .path_and_query()
         .map_or(LIST_TARGET, |target| target.as_str());
     from_a_node(&state, &headers, "GET", target, &[]).await?;
-    Ok(Json(state.live_call_registry.list(&query.tenant)))
+    // Without the steps: a list is asked for on every poll of every call view, and the history of the one call
+    // that wants it is its own request ([`history_here`]).
+    Ok(Json(
+        state
+            .live_call_registry
+            .list(&query.tenant)
+            .into_iter()
+            .map(LiveCall::without_steps)
+            .collect(),
+    ))
 }
 
 /// Another node asks this one's actor to end a call it carries.

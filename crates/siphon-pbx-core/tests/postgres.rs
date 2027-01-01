@@ -1957,7 +1957,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
             142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158,
-            159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172,
+            159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173,
         ]
     );
     drop(connection);
@@ -4028,7 +4028,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
                 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
                 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171,
-                172,
+                172, 173,
             ]
         );
     }
@@ -6200,13 +6200,17 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
         TraceEntry {
             at: started,
             node: Some(NodeId::from("inbound")),
-            step: Step::Entered { block: "inbound" },
+            step: Step::Entered {
+                block: "inbound",
+                target: None,
+            },
         },
         TraceEntry {
             at: started,
             node: Some(NodeId::from("ring")),
             step: Step::Entered {
                 block: "ring_extension",
+                target: None,
             },
         },
         TraceEntry {
@@ -45083,6 +45087,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
             156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172,
+            173,
         ]
     );
     drop(connection);
@@ -45486,7 +45491,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
             140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
-            157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172
+            157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173
         ]
     );
     assert_eq!(report.schema_version, latest_version());

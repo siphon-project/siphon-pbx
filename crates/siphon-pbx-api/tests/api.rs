@@ -18126,7 +18126,7 @@ async fn a_member_is_refused_every_route_that_is_not_opted_in_while_an_administr
         refused += 1;
     }
     assert!(refused > 90, "only {refused} routes were swept");
-    assert_eq!(token_only, 5, "every route of a program's was swept");
+    assert_eq!(token_only, 6, "every route of a program's was swept");
 
     // The routes a member is let into, and their own account's, never answer admin_only.
     for (method, path) in &routes {
@@ -28427,7 +28427,7 @@ async fn operator_token(operator: &mut App, name: &str, scopes: &[&str]) -> (Str
 }
 
 /// Every scope an operator token can carry.
-const EVERY_OPERATOR_SCOPE: [&str; 20] = [
+const EVERY_OPERATOR_SCOPE: [&str; 21] = [
     "organisations:read",
     "organisations:write",
     "voice-bot:write",
@@ -28448,6 +28448,7 @@ const EVERY_OPERATOR_SCOPE: [&str; 20] = [
     "prompts:write",
     "queues:read",
     "queues:agents",
+    "calls:history",
 ];
 
 /// The operator audit log's entries for `action`, newest first.
@@ -38830,6 +38831,8 @@ fn a_live_call(
         answered_at: None,
         translation: siphon_pbx_core::live_call_registry::TranslationState::Off,
         bot: None,
+        call_id: None,
+        steps: Vec::new(),
     }
 }
 
@@ -45926,6 +45929,24 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         200,
     )
     .await;
+    // The history of one call: the record the frozen call above left, asked for by its SIP Call-ID.
+    let history_token = api.token.clone();
+    let history = operator
+        .as_a_program(
+            "GET",
+            &format!(
+                "/api/v1/operator/organisations/{id}/calls/history?sip_call_id=documented@example.invalid"
+            ),
+            &history_token,
+            None,
+        )
+        .await;
+    api.hold(
+        "GET",
+        "/operator/organisations/{id}/calls/history",
+        200,
+        &history,
+    );
     {
         let tpl = "/operator/organisations/{id}/prompts";
         let tpl_one = "/operator/organisations/{id}/prompts/{prompt_id}";
@@ -47488,7 +47509,7 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
         );
         organisation_walked += 1;
     }
-    assert_eq!(organisation_walked, 19);
+    assert_eq!(organisation_walked, 20);
     // The positive control: a method the router does not serve on a documented path is not a route.
     let absent = operator
         .as_a_program("PATCH", "/api/v1/operator/organisations", &token, None)
@@ -47891,6 +47912,7 @@ async fn an_organisation_token_route_needs_exactly_the_scope_its_table_row_names
         "queues:read",
         "calls:live",
         "queues:agents",
+        "calls:history",
     ];
     let body = json!({ "to": "+15550100", "destination": { "voice_bot": bot } });
 
@@ -59948,5 +59970,755 @@ async fn an_operator_token_moves_an_owned_number_to_another_trunk_in_one_request
         .as_a_program("PATCH", &entry_path, &reader, Some(json!({ "label": "x" })))
         .await;
     assert_eq!(error_code(&forbidden), "missing_scope");
+    test.finish().await.expect("cleanup");
+}
+
+// ── what happened to one call, while it is up and after it ───────────────────────────────────────────────
+
+const HISTORY: &str = "/api/v1/calls/history";
+const HISTORY_CALL: &str = "3f1c2a9e-8d4b-4c57-9a61-0b7e5d2c4f10";
+
+fn a_step(
+    kind: siphon_pbx_flow::path::StepKind,
+    extension: Option<&str>,
+    name: &str,
+    outcome: Option<&str>,
+    started: &str,
+    ended: Option<&str>,
+) -> siphon_pbx_flow::path::CallStep {
+    siphon_pbx_flow::path::CallStep {
+        kind,
+        extension: extension.map(str::to_owned),
+        name: Some(name.to_owned()),
+        outcome: outcome.map(str::to_owned),
+        started_at: started.parse().expect("timestamp"),
+        ended_at: ended.map(|ended| ended.parse().expect("timestamp")),
+    }
+}
+
+/// A call that rang 201 for twenty seconds, waited in a queue, and is with a bot now.
+fn a_call_in_its_third_step(
+    tenant: &siphon_pbx_core::TenantId,
+    node: &str,
+    sip_call_id: &str,
+) -> siphon_pbx_core::live_call_registry::LiveCall {
+    use siphon_pbx_flow::path::StepKind;
+    siphon_pbx_core::live_call_registry::LiveCall {
+        call_id: Some(HISTORY_CALL.to_owned()),
+        steps: vec![
+            a_step(
+                StepKind::Extension,
+                Some("201"),
+                "Front desk",
+                Some("no_answer"),
+                "2026-09-16T15:28:01Z",
+                Some("2026-09-16T15:28:21Z"),
+            ),
+            a_step(
+                StepKind::Queue,
+                None,
+                "Sales",
+                Some("failover"),
+                "2026-09-16T15:28:21Z",
+                Some("2026-09-16T15:29:56Z"),
+            ),
+            a_step(
+                StepKind::VoiceBot,
+                None,
+                "Reception",
+                None,
+                "2026-09-16T15:29:56Z",
+                None,
+            ),
+        ],
+        ..a_live_call(tenant, node, sip_call_id, &[])
+    }
+}
+
+#[tokio::test]
+async fn a_token_with_the_history_scope_reads_a_call_that_is_up_by_sip_call_id_and_by_its_id() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let _actor = an_actor_for(
+        &office.state.live_call_registry,
+        a_call_in_its_third_step(&tenant, "siphon-pbx", "call-1@example.com"),
+        None,
+    );
+    let token = token_with(&mut office, "Bots", json!(["calls:history"])).await;
+    let theirs = token_with(&mut other, "Theirs", json!(["calls:history"])).await;
+    let elsewhere = token_with(&mut office, "Screens", json!(["calls:live"])).await;
+
+    let by_sip = office
+        .as_a_backend(
+            "GET",
+            &format!("{HISTORY}?sip_call_id=call-1@example.com"),
+            Some(&token),
+            None,
+        )
+        .await;
+    Documented::new(String::new()).hold("GET", "/calls/history", 200, &by_sip);
+    assert_eq!(by_sip.body["call_id"], HISTORY_CALL);
+    assert_eq!(by_sip.body["sip_call_id"], "call-1@example.com");
+    assert_eq!(by_sip.body["state"], "in_progress");
+    assert_eq!(by_sip.body["ended_at"], Value::Null);
+    let steps = by_sip.body["steps"].as_array().expect("steps");
+    assert_eq!(steps.len(), 3, "{}", by_sip.body);
+    assert_eq!(
+        steps[0],
+        json!({ "kind": "extension", "extension": "201", "name": "Front desk", "outcome": "no_answer",
+                "started_at": "2026-09-16T15:28:01Z", "ended_at": "2026-09-16T15:28:21Z" })
+    );
+    assert_eq!(steps[1]["kind"], "queue");
+    assert_eq!(steps[1]["outcome"], "failover");
+    assert_eq!(
+        (
+            steps[2]["kind"].clone(),
+            steps[2]["outcome"].clone(),
+            steps[2]["ended_at"].clone()
+        ),
+        (json!("voice_bot"), Value::Null, Value::Null),
+        "the step the call is in has no outcome and no end"
+    );
+    // By the call's own id: the same answer.
+    let by_id = office
+        .as_a_backend(
+            "GET",
+            &format!("{HISTORY}?call_id={HISTORY_CALL}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(by_id.status, StatusCode::OK, "{}", by_id.body);
+    assert_eq!(by_id.body, by_sip.body);
+
+    // Another organisation's token asks for the same Call-ID and is told there is no such call, while the
+    // organisation's own token (above) was told everything: the refusal is the call being somebody else's.
+    let theirs_read = other
+        .as_a_backend(
+            "GET",
+            &format!("{HISTORY}?sip_call_id=call-1@example.com"),
+            Some(&theirs),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (theirs_read.status, error_code(&theirs_read)),
+        (StatusCode::NOT_FOUND, "not_found"),
+        "{}",
+        theirs_read.body
+    );
+    let theirs_by_id = other
+        .as_a_backend(
+            "GET",
+            &format!("{HISTORY}?call_id={HISTORY_CALL}"),
+            Some(&theirs),
+            None,
+        )
+        .await;
+    assert_eq!(
+        theirs_by_id.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        theirs_by_id.body
+    );
+    // Another organisation's token at this hostname is no token at all.
+    let crossed = office
+        .as_a_backend(
+            "GET",
+            &format!("{HISTORY}?sip_call_id=call-1@example.com"),
+            Some(&theirs),
+            None,
+        )
+        .await;
+    assert_eq!(crossed.status, StatusCode::UNAUTHORIZED, "{}", crossed.body);
+
+    // The scope is required: another scope of the same organisation reads nothing here.
+    let refused = office
+        .as_a_backend(
+            "GET",
+            &format!("{HISTORY}?sip_call_id=call-1@example.com"),
+            Some(&elsewhere),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "insufficient_scope"),
+        "{}",
+        refused.body
+    );
+    // And no token is no read: the console's session is not one either.
+    let session = office
+        .get(&format!("{HISTORY}?sip_call_id=call-1@example.com"))
+        .await;
+    assert_eq!(session.status, StatusCode::UNAUTHORIZED, "{}", session.body);
+    // A call that is not there is not found, and the question has to name exactly one call.
+    let nobody = office
+        .as_a_backend(
+            "GET",
+            &format!("{HISTORY}?sip_call_id=nobody@example.com"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(nobody.status, StatusCode::NOT_FOUND, "{}", nobody.body);
+    for query in [
+        "",
+        "?sip_call_id=",
+        "?sip_call_id=call-1@example.com&call_id=3f1c2a9e-8d4b-4c57-9a61-0b7e5d2c4f10",
+    ] {
+        let unclear = office
+            .as_a_backend("GET", &format!("{HISTORY}{query}"), Some(&token), None)
+            .await;
+        assert_eq!(
+            unclear.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{query}: {}",
+            unclear.body
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// Record a finished call for `tenant` with this trace and answer the id it was written under.
+async fn a_recorded_call_with_trace(
+    test: &TestDatabase,
+    tenant: &siphon_pbx_core::TenantId,
+    sip_call_id: &str,
+    trace: Vec<siphon_pbx_flow::executor::TraceEntry>,
+) -> String {
+    let at: jiff::Timestamp = "2026-09-16T15:28:00Z".parse().expect("timestamp");
+    siphon_pbx_core::calls::record(
+        &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &siphon_pbx_core::calls::CallRecord {
+            details: Default::default(),
+            tenant: tenant.clone(),
+            sip_call_id: sip_call_id.to_owned(),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            caller_extension: None,
+            flow_id: None,
+            flow_version: 0,
+            started_at: at,
+            ended_at: at + jiff::SignedDuration::from_secs(120),
+            final_code: Some(200),
+            outcome: siphon_pbx_flow::executor::Outcome::HungUp {
+                node: siphon_pbx_flow::ids::NodeId::from("bot"),
+            },
+            trace,
+            legs: Vec::new(),
+        },
+    )
+    .await
+    .expect("record the call")
+}
+
+fn a_trace_line(
+    second: i64,
+    node: &str,
+    step: siphon_pbx_flow::executor::Step,
+) -> siphon_pbx_flow::executor::TraceEntry {
+    siphon_pbx_flow::executor::TraceEntry {
+        at: "2026-09-16T15:28:00Z"
+            .parse::<jiff::Timestamp>()
+            .expect("timestamp")
+            + jiff::SignedDuration::from_secs(second),
+        node: Some(siphon_pbx_flow::ids::NodeId::from(node)),
+        step,
+    }
+}
+
+fn entered_as(
+    block: &'static str,
+    kind: siphon_pbx_flow::path::StepKind,
+    extension: Option<&str>,
+    name: &str,
+) -> siphon_pbx_flow::executor::Step {
+    siphon_pbx_flow::executor::Step::Entered {
+        block,
+        target: Some(siphon_pbx_flow::path::StepTarget {
+            kind,
+            extension: extension.map(str::to_owned),
+            name: Some(name.to_owned()),
+        }),
+    }
+}
+
+fn left_by(port: &str) -> siphon_pbx_flow::executor::Step {
+    siphon_pbx_flow::executor::Step::Left {
+        port: siphon_pbx_flow::ids::PortId::from(port),
+        reason: "because".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_finished_call_is_read_by_sip_call_id_and_by_id_with_every_kind_of_outcome() {
+    use siphon_pbx_flow::executor::{QueueExit, Step};
+    use siphon_pbx_flow::ids::{ExtensionId, QueueId};
+    use siphon_pbx_flow::path::StepKind;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    // Every way a step ends: a phone nobody took, busy, one that could not be rung, a group that answered, a
+    // queue that failed over, a queue the caller gave up on, and a bot the call ended in.
+    let queue = QueueId::from("sales");
+    let trace = vec![
+        a_trace_line(
+            1,
+            "desk",
+            entered_as(
+                "ring_extension",
+                StepKind::Extension,
+                Some("201"),
+                "Front desk",
+            ),
+        ),
+        a_trace_line(21, "desk", left_by("no_answer")),
+        a_trace_line(
+            21,
+            "boss",
+            entered_as(
+                "ring_extension",
+                StepKind::Extension,
+                Some("202"),
+                "Manager",
+            ),
+        ),
+        a_trace_line(22, "boss", left_by("busy")),
+        a_trace_line(
+            22,
+            "away",
+            entered_as(
+                "ring_extension",
+                StepKind::Extension,
+                Some("203"),
+                "On leave",
+            ),
+        ),
+        a_trace_line(22, "away", left_by("unavailable")),
+        a_trace_line(
+            22,
+            "group",
+            entered_as("ring_group", StepKind::RingGroup, None, "Support"),
+        ),
+        a_trace_line(
+            30,
+            "group",
+            Step::Connected {
+                extension: ExtensionId::from("204"),
+            },
+        ),
+        a_trace_line(
+            31,
+            "sales",
+            entered_as("queue", StepKind::Queue, None, "Sales"),
+        ),
+        a_trace_line(
+            40,
+            "sales",
+            Step::LeftQueue {
+                queue: queue.clone(),
+                result: QueueExit::FailedOver,
+            },
+        ),
+        a_trace_line(40, "sales", left_by("failover")),
+        a_trace_line(
+            40,
+            "again",
+            entered_as("queue", StepKind::Queue, None, "Sales"),
+        ),
+        a_trace_line(
+            50,
+            "again",
+            Step::LeftQueue {
+                queue,
+                result: QueueExit::Abandoned,
+            },
+        ),
+        a_trace_line(
+            51,
+            "bot",
+            entered_as("voice_bot", StepKind::VoiceBot, None, "Reception"),
+        ),
+    ];
+    let id = a_recorded_call_with_trace(&test, &tenant, "over-1@example.com", trace).await;
+    let token = token_with(&mut office, "Bots", json!(["calls:history"])).await;
+
+    let by_sip = office
+        .as_a_backend(
+            "GET",
+            &format!("{HISTORY}?sip_call_id=over-1@example.com"),
+            Some(&token),
+            None,
+        )
+        .await;
+    Documented::new(String::new()).hold("GET", "/calls/history", 200, &by_sip);
+    assert_eq!(by_sip.body["state"], "ended");
+    assert_eq!(by_sip.body["call_id"], id.as_str());
+    assert_eq!(by_sip.body["started_at"], "2026-09-16T15:28:00Z");
+    assert_eq!(by_sip.body["ended_at"], "2026-09-16T15:30:00Z");
+    let outcomes: Vec<(String, Value)> = by_sip.body["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .map(|step| {
+            (
+                step["kind"].as_str().unwrap_or_default().to_owned(),
+                step["outcome"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![
+            ("extension".to_owned(), json!("no_answer")),
+            ("extension".to_owned(), json!("busy")),
+            ("extension".to_owned(), json!("unavailable")),
+            ("ring_group".to_owned(), json!("answered")),
+            ("queue".to_owned(), json!("failover")),
+            ("queue".to_owned(), json!("abandoned")),
+            ("voice_bot".to_owned(), json!("ended")),
+        ],
+        "{}",
+        by_sip.body
+    );
+    let steps = by_sip.body["steps"].as_array().expect("steps");
+    assert_eq!(steps[0]["extension"], "201");
+    assert_eq!(steps[0]["name"], "Front desk");
+    assert_eq!(
+        steps[3]["extension"], "204",
+        "the ring group names the extension that answered"
+    );
+    assert_eq!(steps[1]["started_at"], "2026-09-16T15:28:21Z");
+    assert_eq!(steps[1]["ended_at"], "2026-09-16T15:28:22Z");
+    // By the call's own id, the same.
+    let by_id = office
+        .as_a_backend(
+            "GET",
+            &format!("{HISTORY}?call_id={id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(by_id.body, by_sip.body);
+
+    // Another organisation is told there is no such call, by either name; its own call is read by the same
+    // token in the same way.
+    let theirs = token_with(&mut other, "Theirs", json!(["calls:history"])).await;
+    let other_tenant = tenant_of(&test, "other.test").await;
+    let own_id = a_recorded_call_with_trace(
+        &test,
+        &other_tenant,
+        "over-1@example.com",
+        vec![a_trace_line(
+            1,
+            "desk",
+            entered_as("ring_extension", StepKind::Extension, Some("301"), "Theirs"),
+        )],
+    )
+    .await;
+    let control = other
+        .as_a_backend(
+            "GET",
+            &format!("{HISTORY}?sip_call_id=over-1@example.com"),
+            Some(&theirs),
+            None,
+        )
+        .await;
+    assert_eq!(control.status, StatusCode::OK, "{}", control.body);
+    assert_eq!(control.body["call_id"], own_id.as_str());
+    assert_eq!(control.body["steps"][0]["extension"], "301");
+    let refused = other
+        .as_a_backend(
+            "GET",
+            &format!("{HISTORY}?call_id={id}"),
+            Some(&theirs),
+            None,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_same_call_read_while_it_is_up_and_again_after_it_has_the_same_steps() {
+    use siphon_pbx_flow::path::StepKind;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let token = token_with(&mut office, "Bots", json!(["calls:history"])).await;
+    let path = format!("{HISTORY}?sip_call_id=turn-1@example.com");
+    // While it rings: one step, begun and not over.
+    let ringing = siphon_pbx_core::live_call_registry::LiveCall {
+        steps: vec![a_step(
+            StepKind::Extension,
+            Some("201"),
+            "Front desk",
+            None,
+            "2026-09-16T15:28:00Z",
+            None,
+        )],
+        ..a_live_call(&tenant, "siphon-pbx", "turn-1@example.com", &["201"])
+    };
+    let actor = an_actor_for(&office.state.live_call_registry, ringing, None);
+    let up = office.as_a_backend("GET", &path, Some(&token), None).await;
+    assert_eq!(up.body["state"], "in_progress", "{}", up.body);
+    assert_eq!(up.body["steps"][0]["outcome"], Value::Null);
+    // The call goes away and its record is written, as the actor does at the end.
+    actor.abort();
+    let _ = actor.await;
+    for _ in 0..100 {
+        if !office
+            .state
+            .live_call_registry
+            .contains("turn-1@example.com")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        !office
+            .state
+            .live_call_registry
+            .contains("turn-1@example.com")
+    );
+    let id = a_recorded_call_with_trace(
+        &test,
+        &tenant,
+        "turn-1@example.com",
+        vec![
+            a_trace_line(
+                0,
+                "desk",
+                entered_as(
+                    "ring_extension",
+                    StepKind::Extension,
+                    Some("201"),
+                    "Front desk",
+                ),
+            ),
+            a_trace_line(20, "desk", left_by("no_answer")),
+        ],
+    )
+    .await;
+    let over = office.as_a_backend("GET", &path, Some(&token), None).await;
+    assert_eq!(over.body["state"], "ended", "{}", over.body);
+    assert_eq!(over.body["call_id"], id.as_str());
+    // The same step, now left: kind, extension and name are as they were while it rang.
+    for field in ["kind", "extension", "name", "started_at"] {
+        assert_eq!(
+            over.body["steps"][0][field], up.body["steps"][0][field],
+            "{field}"
+        );
+    }
+    assert_eq!(over.body["steps"][0]["outcome"], "no_answer");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_reads_an_organisations_call_history_and_another_organisations_call_is_not_found()
+ {
+    use siphon_pbx_flow::path::StepKind;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let (_other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let other_id = organisation_id(&mut operator, "other.test").await;
+    let _actor = an_actor_for(
+        &office.state.live_call_registry,
+        a_call_in_its_third_step(&tenant, "siphon-pbx", "call-1@example.com"),
+        None,
+    );
+    let id = a_recorded_call_with_trace(
+        &test,
+        &tenant,
+        "over-2@example.com",
+        vec![a_trace_line(
+            0,
+            "desk",
+            entered_as(
+                "ring_extension",
+                StepKind::Extension,
+                Some("201"),
+                "Front desk",
+            ),
+        )],
+    )
+    .await;
+    let (token, _) = operator_token(&mut operator, "History", &["calls:history"]).await;
+    let (without, _) =
+        operator_token(&mut operator, "Organisations", &["organisations:read"]).await;
+    let mut api = Documented::new(token.clone());
+    let me = [("id", office_id.as_str())];
+    let live = operator
+        .as_a_program(
+            "GET",
+            &format!(
+                "/api/v1/operator/organisations/{office_id}/calls/history?sip_call_id=call-1@example.com"
+            ),
+            &token,
+            None,
+        )
+        .await;
+    api.hold(
+        "GET",
+        "/operator/organisations/{id}/calls/history",
+        200,
+        &live,
+    );
+    assert_eq!(live.body["state"], "in_progress");
+    assert_eq!(live.body["steps"].as_array().expect("steps").len(), 3);
+    let over = operator
+        .as_a_program(
+            "GET",
+            &format!("/api/v1/operator/organisations/{office_id}/calls/history?call_id={id}"),
+            &token,
+            None,
+        )
+        .await;
+    api.hold(
+        "GET",
+        "/operator/organisations/{id}/calls/history",
+        200,
+        &over,
+    );
+    assert_eq!(over.body["state"], "ended");
+    // The same calls asked for through another organisation are not found, and a call that is not there
+    // is not found either.
+    for query in ["sip_call_id=call-1@example.com", &format!("call_id={id}")] {
+        let crossed = operator
+            .as_a_program(
+                "GET",
+                &format!("/api/v1/operator/organisations/{other_id}/calls/history?{query}"),
+                &token,
+                None,
+            )
+            .await;
+        assert_eq!(
+            (crossed.status, error_code(&crossed)),
+            (StatusCode::NOT_FOUND, "not_found"),
+            "{query}: {}",
+            crossed.body
+        );
+    }
+    // The scope is needed, and an operator's own session reads it too.
+    let refused = operator
+        .as_a_program(
+            "GET",
+            &format!(
+                "/api/v1/operator/organisations/{office_id}/calls/history?sip_call_id=call-1@example.com"
+            ),
+            &without,
+            None,
+        )
+        .await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "missing_scope"),
+        "{}",
+        refused.body
+    );
+    let session = operator
+        .get(&format!(
+            "/api/v1/operator/organisations/{office_id}/calls/history?sip_call_id=call-1@example.com"
+        ))
+        .await;
+    assert_eq!(session.status, StatusCode::OK, "{}", session.body);
+    let _ = me;
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_history_of_a_call_another_node_carries_is_read_from_the_node_and_names_an_unreachable_one()
+ {
+    use siphon_pbx_core::live_call_registry::LiveCallRegistry;
+    // Node A carries the call and is reached at its cluster address; the program asks node B. B reads the
+    // membership from the database and asks A over the signed request: nothing is faked between them.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let mut node_a = office.as_a_node("node-a", 0, CLUSTER_NETWORK);
+    node_a.state.live_call_registry = Arc::new(LiveCallRegistry::new(node_a.state.node.clone()));
+    node_a.router = router(node_a.state.clone());
+    let port = listening(siphon_pbx_api::cluster_router(node_a.state.clone())).await;
+    let mut node_b = office.as_a_node("node-b", port, CLUSTER_NETWORK);
+    node_b.state.live_call_registry = Arc::new(LiveCallRegistry::new(node_b.state.node.clone()));
+    node_b.router = router(node_b.state.clone());
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    let _on_a = an_actor_for(
+        &node_a.state.live_call_registry,
+        a_call_in_its_third_step(&tenant, "node-a", "on-a@example.invalid"),
+        None,
+    );
+    let token = token_with(&mut node_b, "Bots", json!(["calls:history"])).await;
+
+    let read = node_b
+        .as_a_backend(
+            "GET",
+            &format!("{HISTORY}?sip_call_id=on-a@example.invalid"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["state"], "in_progress");
+    assert_eq!(
+        read.body["steps"].as_array().expect("steps").len(),
+        3,
+        "{}",
+        read.body
+    );
+    let by_id = node_b
+        .as_a_backend(
+            "GET",
+            &format!("{HISTORY}?call_id={HISTORY_CALL}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(by_id.body, read.body);
+    // The list another node is sent leaves the steps out, so a list of every call stays small.
+    let listed = node_b.get("/api/v1/calls/live").await;
+    assert_eq!(listed.body["calls"][0]["id"], "on-a@example.invalid");
+    assert!(
+        listed.body["calls"][0].get("steps").is_none(),
+        "{}",
+        listed.body
+    );
+
+    // A call nobody carries is not found while every member answers; with a member that cannot be reached it
+    // may be there, and the answer says so instead of "no such call".
+    let missing = node_b
+        .as_a_backend(
+            "GET",
+            &format!("{HISTORY}?sip_call_id=nowhere@example.invalid"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    a_live_member(&test, "node-c", "127.0.0.2").await;
+    let unsure = node_b
+        .as_a_backend(
+            "GET",
+            &format!("{HISTORY}?sip_call_id=nowhere@example.invalid"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (unsure.status, error_code(&unsure)),
+        (StatusCode::BAD_GATEWAY, "node_unreachable"),
+        "{}",
+        unsure.body
+    );
     test.finish().await.expect("cleanup");
 }

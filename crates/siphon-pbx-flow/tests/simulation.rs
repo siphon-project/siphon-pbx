@@ -11565,11 +11565,11 @@ fn the_hand_over_is_traced_between_the_two_flows_blocks() {
         .expect("an EnteredFlow line");
     assert!(matches!(
         &simulation.trace[at_hand_over - 1].step,
-        Step::Entered { block } if *block == "go_to_flow"
+        Step::Entered { block, .. } if *block == "go_to_flow"
     ));
     assert!(matches!(
         &simulation.trace[at_hand_over + 1].step,
-        Step::Entered { block } if *block == "inbound"
+        Step::Entered { block, .. } if *block == "inbound"
     ));
 }
 
@@ -14694,4 +14694,90 @@ fn a_note_beside_the_flow_reaches_the_path_and_moves_nothing() {
         Some(Step::Note { text }) if text == "a listener brought a bot in"
     ));
     assert_eq!(executor.outcome().cloned(), outcome_before);
+}
+
+// ── a call's history: the steps read out of the trace ───────────────────────────────────────────────
+
+mod history {
+    use super::*;
+    use siphon_pbx_flow::path::{CallStep, StepKind, steps_of};
+
+    fn steps(simulation: &Simulation) -> Vec<CallStep> {
+        steps_of(&simulation.trace)
+    }
+
+    #[test]
+    fn a_ring_nobody_answers_is_a_step_of_the_extension_left_by_no_answer() {
+        let scenario = with_phones(
+            scenario(WEDNESDAY_1728),
+            &[("204", phone(PhoneState::Available, None))],
+        );
+        let directory = StaticDirectory::new().with_extension_name("204", "Front desk");
+        let simulation = run_with(ring_flow(), &directory, &scenario);
+        let steps = steps(&simulation);
+        assert_eq!(steps.len(), 1, "{steps:#?}");
+        assert_eq!(steps[0].kind, StepKind::Extension);
+        assert_eq!(steps[0].extension.as_deref(), Some("204"));
+        assert_eq!(steps[0].name.as_deref(), Some("Front desk"));
+        assert_eq!(steps[0].outcome.as_deref(), Some("no_answer"));
+        let rang_for = steps[0].ended_at.expect("the ring ended") - steps[0].started_at;
+        assert_eq!(rang_for.get_seconds(), 20, "the ring's own timeout");
+    }
+
+    #[test]
+    fn an_extension_on_do_not_disturb_is_a_step_left_by_unavailable_and_an_answered_ring_is_answered()
+     {
+        let scenario = with_phones(
+            scenario(WEDNESDAY_1728),
+            &[("201", phone(PhoneState::Available, Some(2_000)))],
+        );
+        let directory = forwarding_directory().with_do_not_disturb("201");
+        let silenced = steps(&run_with(ringing_201(), &directory, &scenario));
+        assert_eq!(silenced.len(), 1, "{silenced:#?}");
+        assert_eq!(silenced[0].outcome.as_deref(), Some("unavailable"));
+        assert_eq!(silenced[0].started_at, silenced[0].ended_at.expect("ended"));
+        // The control: the same phone, not on do-not-disturb, is rung and answers.
+        let answered = steps(&run_with(ringing_201(), &forwarding_directory(), &scenario));
+        assert_eq!(answered.len(), 1, "{answered:#?}");
+        assert_eq!(answered[0].outcome.as_deref(), Some("answered"));
+        assert_eq!(answered[0].extension.as_deref(), Some("201"));
+    }
+
+    #[test]
+    fn a_busy_extension_is_busy_and_a_phone_that_is_not_registered_is_unavailable() {
+        let busy = with_phones(
+            scenario(WEDNESDAY_1728),
+            &[("204", phone(PhoneState::Busy, None))],
+        );
+        assert_eq!(
+            steps(&run(ring_flow(), &busy))[0].outcome.as_deref(),
+            Some("busy")
+        );
+        assert_eq!(
+            steps(&run(ring_flow(), &scenario(WEDNESDAY_1728)))[0]
+                .outcome
+                .as_deref(),
+            Some("unavailable")
+        );
+    }
+
+    #[test]
+    fn a_block_that_only_routes_is_not_a_step() {
+        let scenario = with_phones(
+            scenario(WEDNESDAY_1728),
+            &[("204", phone(PhoneState::Available, Some(1_000)))],
+        );
+        let simulation = run(ring_flow(), &scenario);
+        assert!(
+            simulation.trace.iter().any(
+                |entry| matches!(&entry.step, Step::Entered { block, .. } if *block == "inbound")
+            ),
+            "the flow did pass its entry block"
+        );
+        assert!(
+            steps(&simulation)
+                .iter()
+                .all(|step| step.kind == StepKind::Extension)
+        );
+    }
 }

@@ -90,6 +90,15 @@ pub struct LiveCall {
     /// call. A node that predates the field says nothing, which reads as none.
     #[serde(default)]
     pub bot: Option<String>,
+    /// The id the call's record is written under, when the call was given one as it began: what
+    /// `GET /calls/history` answers as `call_id` while the call is up, and what the record is found by after.
+    /// A node that predates the field says nothing, which reads as none.
+    #[serde(default)]
+    pub call_id: Option<String>,
+    /// What has happened to the call so far, as the steps it went through, oldest first: the call's history
+    /// read from its trace ([`siphon_pbx_flow::path`]). A node that predates the field says none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<siphon_pbx_flow::path::CallStep>,
 }
 
 /// Where a call's translation stands, as an administrator is told.
@@ -106,6 +115,15 @@ pub enum TranslationState {
 }
 
 impl LiveCall {
+    /// The call without its steps: what the list another node is sent carries, so that a list of every call does
+    /// not grow with every call's history.
+    pub fn without_steps(self) -> Self {
+        Self {
+            steps: Vec::new(),
+            ..self
+        }
+    }
+
     /// Whether one of these extensions is the call's caller, is ringing, or is connected: what makes a call
     /// a member's, who holds those extensions and no others.
     pub fn involves(&self, extensions: &[String]) -> bool {
@@ -577,6 +595,8 @@ mod tests {
             answered_at: None,
             translation: TranslationState::Off,
             bot: None,
+            call_id: None,
+            steps: Vec::new(),
         }
     }
 

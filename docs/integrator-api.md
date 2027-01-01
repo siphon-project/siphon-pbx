@@ -89,6 +89,7 @@ A response to every route in this document carries `Cache-Control: no-store`.
 | `cdrs:read` | `GET /operator/cdrs`: every organisation's [call detail records](call-detail-records.md#pulling-cdrs) by cursor, or one organisation's. Billing data of every organisation, so no other scope implies it; it does not reach where records are delivered. |
 | `queues:read` | `GET` of an organisation's [queue status](#queue-status): callers waiting, the longest wait and the agents free, as counts. No other scope implies it. |
 | `queues:agents` | Reading who is [logged in to an organisation's queues](#queue-agents), logging them in and out, and putting them on a break. It changes nothing else of a queue, and no other scope implies it. |
+| `calls:history` | `GET` of [what happened to one call](#call-history) of an organisation, while it is up and after it: who was rung, which queue held the caller, which bot took them, and how each ended. It names callers and colleagues, so no other scope implies it, and it changes no call. |
 
 The scopes for organisations and the voice bot (`organisations:read`, `organisations:write`, `voice-bot:write`)
 are described in [architecture.md](architecture.md). **No scope reads a flow's blocks**: an operator token has no
@@ -1744,7 +1745,8 @@ the `sip_call_id` of its [call detail record](call-detail-records.md).
   be missing.
 - The scope names callers, so no other scope implies it. It reads and nothing else: ending a call takes a console
   session, and switching translation takes `calls:translate`.
-- An operator token has no such scope: no operator token reads an organisation's calls.
+- An operator token has no such scope: no operator token reads an organisation's list of calls. What happened to one
+  call is [`GET /calls/history`](#call-history).
 - It is a snapshot to poll, not a feed: a call that rings for less than your interval may never be in one.
 
 ## Call events
@@ -1786,6 +1788,59 @@ data: {"id":"MTIz","type":"call.ringing","at":"2026-12-25T10:00:03.120Z","call_i
 - **Token only.** The route takes no console session, and a request from a browser (an `Origin` header) is refused,
   as for the other token routes. The scope names callers, so no other scope implies it, and an operator token has
   no such scope.
+
+## Call history
+
+`GET /api/v1/calls/history?sip_call_id=...` at the organisation's own hostname says what happened to one call so far:
+who was rung, which queue held the caller, which voice bot took them, and how each of those ended. It is for a program
+with an organisation API token that carries `calls:history`, and it answers the same shape while the call is up and
+after it. Name the call by its SIP Call-ID (`sip_call_id`, which a voice bot's brief and a Prepare request carry as
+`call_id`) or by its own id (`call_id`, the one its [detail record](call-detail-records.md) is written under and the
+call events carry); exactly one, else `422`.
+
+```json
+{
+  "call_id": "3f1c2a9e-8d4b-4c57-9a61-0b7e5d2c4f10",
+  "sip_call_id": "call-1@example.com",
+  "state": "in_progress",
+  "started_at": "2026-12-01T10:00:00Z",
+  "ended_at": null,
+  "steps": [
+    { "kind": "extension", "extension": "201", "name": "Front desk", "outcome": "no_answer",
+      "started_at": "2026-12-01T10:00:01Z", "ended_at": "2026-12-01T10:00:21Z" },
+    { "kind": "queue", "name": "Sales", "outcome": "failover",
+      "started_at": "2026-12-01T10:00:21Z", "ended_at": "2026-12-01T10:01:56Z" },
+    { "kind": "voice_bot", "name": "Reception", "outcome": null,
+      "started_at": "2026-12-01T10:01:56Z", "ended_at": null }
+  ]
+}
+```
+
+- **`state`** is `in_progress` while the call is up and `ended` after it. `ended_at` is `null` while it is up.
+  `call_id` is `null` only for a call that is up and was never given one.
+- **`steps`** are in the order the call went through them. A step is a block that does something to the caller: it
+  rings a phone (`extension`), a ring group (`ring_group`), holds them in a queue (`queue`), gives them to a voice bot
+  (`voice_bot`) or places them out to a number (`number`). Blocks that only route (a schedule, a menu, a variable) are
+  not steps. A client ignores a `kind` it does not know.
+- **`extension`** is the phone the step rang; for a ring group or a queue it is the one that answered, and it is left
+  out when there is none. **`name`** is the extension's or the queue's own name, else the block's label in the flow
+  editor, else `null`.
+- **`outcome`** is the port the block was left by (`no_answer`, `busy`, `unavailable`, `failover`, `breakout`, and the
+  block's own ports), `answered` when a phone or an agent took the call, and `abandoned` or `ended` when the caller was
+  gone first. It is `null` for the step the call is in now, and only for that one. An extension that could not be
+  rung (do not disturb, not registered) is a step with `unavailable`, begun and ended at the same moment.
+- **While the call is up** the steps are read from the call itself, on whichever node carries it; after it, from the
+  call's record. A call that was up before this release was installed, and whose record was written by an earlier
+  one, has its kinds and outcomes but no `extension` or `name`.
+- A Call-ID that a caller reused names the newest call. A call of another organisation is `404 not_found`, exactly as
+  one that does not exist is, so the answer does not say that a Call-ID is somebody else's. `502 node_unreachable`
+  when the call may be on a node that did not answer.
+- **Token only.** The route takes no console session, and a request from a browser (an `Origin` header) is refused. The
+  scope names callers and colleagues, so no other scope implies it, and it changes no call.
+
+For an operator, `GET /operator/organisations/{organisation}/calls/history` takes the same query and answers the same
+shape for the organisation it names, with an operator session or an operator token that carries `calls:history`. A
+call of another organisation is `404` there too.
 
 ## Placed calls
 
