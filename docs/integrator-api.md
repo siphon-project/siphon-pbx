@@ -243,6 +243,32 @@ de-registered from the carrier.
 - 404 `not_found`: no such organisation or trunk, which includes a trunk already deleted: **repeating a delete
   answers 404**, and the way to be idempotent is to treat that 404 as done.
 
+### `PUT /operator/organisations/{organisation}/trunks/{trunk_id}/presented-number`
+
+Scope `trunks:write`. **Say which of the trunk's own numbers a call out over it shows**, or leave it to the carrier.
+It is read as `presented_number` on the trunk (`null` until one is set) and written only here: it is not a field of
+the `PUT` by name, which leaves it as it is. It is the same function as the console's, so its rules are the
+console's. Body:
+
+```json
+{ "presented_number": "+15550140" }
+```
+
+`presented_number` is one number, 7 to 15 digits not starting with 0 and with an optional leading `+`, or `null`
+(or an empty string) to leave the number to the carrier. It must be one the trunk holds: **assign it to the trunk
+first**, with `trunk` on [`POST .../owned-numbers`](#post-operatororganisationsorganisationowned-numbers).
+
+- 200: the trunk, with the number set.
+- 403 `missing_scope`: the token lacks `trunks:write`.
+- 404 `not_found`: no such organisation, or no such trunk in it.
+- 422 `invalid`: not a number of that shape, or **a number that is not one of this trunk's own numbers**, which
+  includes one the organisation does not own, and one it owns but has assigned to another trunk or to none.
+  Nothing is written.
+- 422 `bad_request`: a field this route does not take.
+
+A trunk stops presenting a number when it is taken out of the trunk's numbers (see
+[`DELETE .../owned-numbers/{entry}`](#delete-operatororganisationsorganisationowned-numbersentry)).
+
 ### Effects of a write
 
 A write has the same effects as the same change made in the organisation's console: siphon-sip is asked to

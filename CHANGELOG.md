@@ -8,6 +8,10 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **An operator token can set the number a trunk presents.** `PUT /operator/organisations/{id}/trunks/{trunk_id}/presented-number`
+  (scope `trunks:write`) takes `{"presented_number": "+15550140"}`, or null for the carrier's choice, and is the
+  console's own write: a number the trunk does not hold among its own is refused 422. The trunk reads it as
+  `presented_number`. No migration.
 - **A voice bot can answer the prepare step with a number, and the flow dials it.** `{"dial": "+15550142"}` in the
   ready post leaves a Prepare bot block by its new optional port `dial`, or by `dial_record` when the bot also sends
   `"record": true` (by `dial` when only that is connected). The number is in the variable `prepared.number`, and a

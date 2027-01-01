@@ -129,6 +129,27 @@ pub async fn set_presented_number(
     Ok(Json(trunk))
 }
 
+/// The operator's [`set_presented_number`]: the same [`numbers::set_presented_number`], so a number the trunk
+/// does not hold among its own is refused 422 here as there. From the console or with a `trunks:write` token.
+pub async fn operator_set_presented_number(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path((id, trunk_id)): Path<(String, String)>,
+    ApiJson(body): ApiJson<PresentedNumberBody>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = organisation(&state, &id).await?;
+    let trunk = numbers::set_presented_number(
+        &state.database,
+        Actor::Operator(&operator),
+        &tenant,
+        &TrunkId::new(trunk_id),
+        body.presented_number.as_deref(),
+    )
+    .await?;
+    tracing::info!(organisation = %tenant, operator = %operator.operator_id, trunk = %trunk.id, "a trunk's presented number was set by the operator");
+    Ok((no_store(), Json(trunk)))
+}
+
 // ---- The operator's: numbers led to flows, and the default flow ----
 
 /// The header every answer here carries: which flow answers which number is the organisation's routing, not

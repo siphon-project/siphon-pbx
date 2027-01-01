@@ -46384,6 +46384,15 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         200,
     )
     .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{trunks}/{{trunk_id}}/presented-number"),
+        &[("id", &id), ("trunk_id", &trunk_id)],
+        Some(json!({ "presented_number": null })),
+        200,
+    )
+    .await;
     api.call(&mut operator, "PUT", &format!("{trunks}/by-name/{{name}}"), &[("id", &id), ("name", "Digest")], Some(json!({ "name": "Digest", "direction": "outbound", "host": "digest.example.com", "transport": "tls", "authentication": "digest", "username": "office", "password": "a-carrier-password", "registers": true, "realm": "digest.example.com", "diversion_headers": "none", "media": "srtp" })), 201).await;
 
     // An organisation's own voice bots.
@@ -59439,5 +59448,133 @@ async fn an_organisation_may_open_ten_streams_and_the_eleventh_is_told_to_wait()
     drop(_theirs);
     assert_eq!(streams.open_streams(), 0);
     assert!(!streams.polling());
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_token_sets_a_trunks_presented_number_only_to_a_number_the_trunk_holds() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (writer, _) = operator_token(
+        &mut operator,
+        "Trunk writer",
+        &["trunks:write", "numbers:write"],
+    )
+    .await;
+    let (reader, _) = operator_token(&mut operator, "Trunk reader", &["trunks:read"]).await;
+    let created = operator
+        .as_a_program(
+            "PUT",
+            &trunk_by_name(&id, "Carrier"),
+            &writer,
+            Some(address_trunk("Carrier", &["198.51.100.0/24"])),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let trunk_id = created.body["id"].as_str().expect("id").to_owned();
+    assert_eq!(created.body["presented_number"], Value::Null);
+    let presented = format!("{}/{trunk_id}/presented-number", trunks_path(&id));
+
+    // The owned number is the control for both refusals below: it is the organisation's and the trunk's.
+    let added = operator
+        .as_a_program(
+            "POST",
+            &owned_numbers_path(&id),
+            &writer,
+            Some(json!({ "from": "+15570140", "trunk": trunk_id })),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    // Owned by the organisation, assigned to no trunk.
+    let unassigned = operator
+        .as_a_program(
+            "POST",
+            &owned_numbers_path(&id),
+            &writer,
+            Some(json!({ "from": "+15570141" })),
+        )
+        .await;
+    assert_eq!(
+        unassigned.status,
+        StatusCode::CREATED,
+        "{}",
+        unassigned.body
+    );
+
+    for refused in ["+15570141", "+15570199", "not a number"] {
+        let reply = operator
+            .as_a_program(
+                "PUT",
+                &presented,
+                &writer,
+                Some(json!({ "presented_number": refused })),
+            )
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{refused}: {}",
+            reply.body
+        );
+        assert_eq!(error_code(&reply), "invalid", "{refused}");
+    }
+    let still_none = operator
+        .as_a_program("GET", &trunks_path(&id), &reader, None)
+        .await;
+    assert_eq!(still_none.body[0]["presented_number"], Value::Null);
+
+    let set = operator
+        .as_a_program(
+            "PUT",
+            &presented,
+            &writer,
+            Some(json!({ "presented_number": "+15570140" })),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(set.body["presented_number"], "+15570140");
+    let read = operator
+        .as_a_program("GET", &trunks_path(&id), &reader, None)
+        .await;
+    assert_eq!(read.body[0]["presented_number"], "+15570140");
+    // What the organisation's own console reads is the same trunk, with the same number.
+    let own = office.get(&format!("/api/v1/trunks/{trunk_id}")).await;
+    assert_eq!(own.body["presented_number"], "+15570140");
+
+    // The scope: a reader may not write, and an unknown trunk is not found.
+    let forbidden = operator
+        .as_a_program(
+            "PUT",
+            &presented,
+            &reader,
+            Some(json!({ "presented_number": null })),
+        )
+        .await;
+    assert_eq!(error_code(&forbidden), "missing_scope");
+    let unknown = operator
+        .as_a_program(
+            "PUT",
+            &format!(
+                "{}/00000000-0000-4000-8000-0000000000cc/presented-number",
+                trunks_path(&id)
+            ),
+            &writer,
+            Some(json!({ "presented_number": null })),
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+
+    let cleared = operator
+        .as_a_program(
+            "PUT",
+            &presented,
+            &writer,
+            Some(json!({ "presented_number": null })),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["presented_number"], Value::Null);
     test.finish().await.expect("cleanup");
 }
