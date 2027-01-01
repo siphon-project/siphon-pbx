@@ -997,12 +997,6 @@ impl CallControl for FakeControl {
     fn reject_refer(&self, _code: u16, _reason: &'static str) -> VerbFuture<'_> {
         self.other("reject_refer")
     }
-    fn accept_refer_controller(&self, _timeout_secs: u32) -> VerbFuture<'_> {
-        self.other("accept_refer_controller")
-    }
-    fn complete_refer(&self, _code: u16, _reason: &'static str) -> VerbFuture<'_> {
-        self.other("complete_refer")
-    }
     fn unbridge(&self) -> VerbFuture<'_> {
         self.other("unbridge")
     }

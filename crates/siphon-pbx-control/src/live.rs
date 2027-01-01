@@ -599,24 +599,6 @@ impl CallControl for LiveCall {
         })
     }
 
-    fn accept_refer_controller(&self, timeout_secs: u32) -> VerbFuture<'_> {
-        Box::pin(async move {
-            self.call
-                .accept_refer_controller(Some(timeout_secs))
-                .await
-                .map_err(verb_error)
-        })
-    }
-
-    fn complete_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
-        Box::pin(async move {
-            self.call
-                .complete_refer(code, Some(reason))
-                .await
-                .map_err(verb_error)
-        })
-    }
-
     fn unbridge(&self) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call

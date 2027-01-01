@@ -12514,9 +12514,7 @@ pub(crate) mod tests {
         /// the decision deadline expires.
         RejectRefer(u16, &'static str),
         /// The pending REFER was accepted for the application to carry out, with this many seconds to report.
-        AcceptReferController(u32),
         /// How a transfer the application carried out went, as the phone is told.
-        CompleteRefer(u16, &'static str),
         /// The call's bridge was taken down.
         Unbridge,
         /// A transfer carried out to one of the organisation's own phones: the address-of-record rung,
@@ -13460,16 +13458,6 @@ pub(crate) mod tests {
                 }
                 result
             })
-        }
-
-        fn accept_refer_controller(&self, timeout_secs: u32) -> VerbFuture<'_> {
-            self.record(Verb::AcceptReferController(timeout_secs));
-            Box::pin(async { Ok(()) })
-        }
-
-        fn complete_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
-            self.record(Verb::CompleteRefer(code, reason));
-            Box::pin(async { Ok(()) })
         }
 
         fn unbridge(&self) -> VerbFuture<'_> {
@@ -20481,7 +20469,7 @@ pub(crate) mod tests {
     }
 
     /// How a consult's phone was answered: the verb, the status and the phrase.
-    type Answered = (&'static str, u16, &'static str);
+    type Answered = (&'static str, u16, String);
 
     /// A warm transfer's consult leg, as the actor drives it: every verb it was sent, in order.
     struct FakeConsultLeg {
@@ -20640,16 +20628,6 @@ pub(crate) mod tests {
         fn release_party(&self, _party: siphon_pbx_core::call_join::JoinParty) -> VerbFuture<'_> {
             self.did("release_party")
         }
-        fn accept_refer_controller(&self, _timeout_secs: u32) -> VerbFuture<'_> {
-            self.did("accept_refer_controller")
-        }
-        fn complete_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
-            self.answers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(("complete_refer", code, reason));
-            self.did("complete_refer")
-        }
         fn unbridge(&self) -> VerbFuture<'_> {
             self.did("unbridge")
         }
@@ -20657,7 +20635,7 @@ pub(crate) mod tests {
             self.answers
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(("reject_refer", code, reason));
+                .push(("reject_refer", code, reason.to_owned()));
             self.did("reject_refer")
         }
         fn refer(&self, _to: String) -> VerbFuture<'_> {
@@ -20701,7 +20679,11 @@ pub(crate) mod tests {
         fn accept_refer_to_report_later(&self, _timeout_secs: u32) -> VerbFuture<'_> {
             self.did("accept_refer_to_report_later")
         }
-        fn complete_refer(&self, _code: u16, _reason: String) -> VerbFuture<'_> {
+        fn complete_refer(&self, code: u16, reason: String) -> VerbFuture<'_> {
+            self.answers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(("complete_refer", code, reason));
             self.did("complete_refer")
         }
         fn detach_bot(&self) -> VerbFuture<'_> {
@@ -35457,12 +35439,12 @@ pub(crate) mod tests {
     }
 
     /// What the consult's phone was answered, as `(verb, status, phrase)`.
-    fn answered_to(finished: &Finished, verb: &str) -> Vec<(u16, &'static str)> {
+    fn answered_to<'a>(finished: &'a Finished, verb: &str) -> Vec<(u16, &'a str)> {
         finished
             .consult_answers
             .iter()
             .filter(|(answered, _, _)| *answered == verb)
-            .map(|(_, code, reason)| (*code, *reason))
+            .map(|(_, code, reason)| (*code, reason.as_str()))
             .collect()
     }
 
@@ -35491,7 +35473,11 @@ pub(crate) mod tests {
             answered_to(&finished, "reject_refer"),
             vec![(603, "Consult In Progress")]
         );
-        assert!(!finished.consult_verbs.contains(&"accept_refer_controller"));
+        assert!(
+            !finished
+                .consult_verbs
+                .contains(&"accept_refer_to_report_later")
+        );
         assert!(at_verb(&finished, |verb| matches!(verb, Verb::Unbridge)).is_none());
     }
 
@@ -35515,7 +35501,7 @@ pub(crate) mod tests {
             finished.consult_verbs,
             vec![
                 "detach_bot",
-                "accept_refer_controller",
+                "accept_refer_to_report_later",
                 "complete_refer",
                 "hangup"
             ],
@@ -35579,7 +35565,7 @@ pub(crate) mod tests {
             finished.consult_verbs,
             vec![
                 "detach_bot",
-                "accept_refer_controller",
+                "accept_refer_to_report_later",
                 "complete_refer",
                 "hangup"
             ]

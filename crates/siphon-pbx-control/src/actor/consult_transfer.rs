@@ -97,7 +97,11 @@ impl Calling<'_> {
                         .accept_refer_to_teams(leg, self.caller_origin, via)
                         .await
                 }
-                HandOver::Out(leg) => self.control.accept_refer_out(leg, self.caller_origin, via).await,
+                HandOver::Out(leg) => {
+                    self.control
+                        .accept_refer_out(leg, self.caller_origin, via)
+                        .await
+                }
             };
         }
         let (target, presented) = match to {
@@ -196,7 +200,7 @@ impl Calling<'_> {
             Some(consult) => {
                 consult
                     .control
-                    .accept_refer_controller(REFER_TIMEOUT_SECS)
+                    .accept_refer_to_report_later(REFER_TIMEOUT_SECS)
                     .await
             }
             None => return,
@@ -256,14 +260,22 @@ impl Calling<'_> {
                     &extension,
                     &survivor,
                     asking.as_ref(),
+                    crate::control::TransferVia::AcceptingTheRefer,
                     services,
                     tenant,
                 )
                 .await
             }
             crate::transfer::Carry::Outside(number) => {
-                self.transfer_out(&number, &survivor.0, asking.as_ref(), services, tenant)
-                    .await
+                self.transfer_out(
+                    &number,
+                    &survivor.0,
+                    asking.as_ref(),
+                    crate::control::TransferVia::AcceptingTheRefer,
+                    services,
+                    tenant,
+                )
+                .await
             }
         };
         if let Some(refusal) = refusal {
@@ -320,7 +332,11 @@ impl Calling<'_> {
         let Some(consult) = self.consult.as_ref() else {
             return;
         };
-        if let Err(error) = consult.control.complete_refer(code, reason).await {
+        if let Err(error) = consult
+            .control
+            .complete_refer(code, reason.to_owned())
+            .await
+        {
             tracing::info!(
                 sip_call_id = self.sip_call_id,
                 consult_sip_call_id = consult.sip_call_id,
