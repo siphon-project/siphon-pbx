@@ -92,10 +92,23 @@ pub async fn live_extension_states(
         .into_iter()
         .map(|registration| registration.number.as_str().to_owned())
         .collect();
-    let report = if registered.is_empty() {
+    // An extension bound to a Teams user has no phone registered, so the registrations never name it, yet it
+    // can be on a call: it is asked about too, and only ever read as busy (it is not "registered and free").
+    let teams_bound: Vec<String> = teams::list(database, tenant)
+        .await?
+        .into_iter()
+        .map(|line| line.extension.as_str().to_owned())
+        .filter(|extension| !registered.contains(extension))
+        .collect();
+    let asked: Vec<String> = registered
+        .iter()
+        .chain(teams_bound.iter())
+        .cloned()
+        .collect();
+    let report = if asked.is_empty() {
         crate::cluster_busy::ClusterBusyReport::default()
     } else {
-        match tokio::time::timeout(BUSY_DEADLINE, busy.busy(tenant, &registered)).await {
+        match tokio::time::timeout(BUSY_DEADLINE, busy.busy(tenant, &asked)).await {
             Ok(report) => report,
             Err(_) => {
                 tracing::warn!(
@@ -110,7 +123,7 @@ pub async fn live_extension_states(
             }
         }
     };
-    let states = registered
+    let mut states: BTreeMap<ExtensionId, ExtensionState> = registered
         .into_iter()
         .map(|number| {
             let state = if report.busy.contains_key(&number) {
@@ -121,6 +134,11 @@ pub async fn live_extension_states(
             (ExtensionId::from(number), state)
         })
         .collect();
+    for number in teams_bound {
+        if report.busy.contains_key(&number) {
+            states.insert(ExtensionId::from(number), ExtensionState::Busy);
+        }
+    }
     Ok(LiveExtensionStates {
         states,
         unreachable: report.unreachable,

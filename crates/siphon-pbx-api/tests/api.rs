@@ -54988,7 +54988,7 @@ async fn a_bot_reads_the_live_state_of_each_destination_its_block_allows_and_not
                 { "name": "desks", "kind": "ring_group", "available": 1, "size": 3 },
                 { "name": "mobile", "kind": "number", "state": "unknown" },
                 { "name": "sales", "kind": "queue", "waiting": 3, "agents_available": 1,
-                  "longest_wait_secs": 42, "expected_wait_secs": null }
+                  "agents_present": 2, "longest_wait_secs": 42, "expected_wait_secs": null }
             ],
             "partial": false
         })
@@ -55251,7 +55251,7 @@ async fn busy_and_queue_lines_are_cluster_wide_and_an_unreachable_node_makes_the
     assert_eq!(
         read.body["destinations"][3],
         json!({ "name": "sales", "kind": "queue", "waiting": 3, "agents_available": 1,
-                "longest_wait_secs": 75, "expected_wait_secs": null }),
+                "agents_present": 2, "longest_wait_secs": 75, "expected_wait_secs": null }),
         "1 + 2 waiting, the longer of 30 and 75, and only 202 free"
     );
     assert_eq!(read.body["partial"], false, "{}", read.body);

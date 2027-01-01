@@ -9,9 +9,12 @@
 //! is counts and durations.
 //!
 //! **One answer everywhere.** Every state is read from the directory a call runs against
-//! ([`crate::directory::load_with_live_states`]): an extension as an Extension status block reads it, and a
-//! queue's agents as [`siphon_pbx_flow::queue::member_available`] judges them for the queue status. So a bot,
-//! a flow and a wallboard cannot disagree about whether 201 is free, on do-not-disturb or on a break.
+//! ([`crate::directory::load_with_live_states`]): an extension as the queue judges its agents
+//! ([`siphon_pbx_flow::queue::agent_state`]: one that rings in Teams or through an app is reachable although
+//! no phone of theirs is registered, and busy when the cluster has it on a call), and a queue's agents as
+//! [`siphon_pbx_flow::queue::member_available`] and [`siphon_pbx_flow::queue::member_state`] judge them for
+//! the queue status. So a bot, a flow and a wallboard cannot disagree about whether 201 is free, on
+//! do-not-disturb or on a break.
 //!
 //! This is the pure half: given the directory and the queue lines, which are read elsewhere (the cluster-wide
 //! ones need the HTTP API), it says what each destination reads as.
@@ -21,7 +24,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use siphon_pbx_flow::directory::{Directory, ExtensionState};
 use siphon_pbx_flow::ids::{QueueId, TransferDestinationName};
-use siphon_pbx_flow::queue::{QueueSettings, member_available};
+use siphon_pbx_flow::queue::{QueueSettings, agent_state, member_available, member_state};
 
 use crate::queue_lines::QueueLine;
 use crate::transfer_destinations::{TransferDestination, TransferTarget};
@@ -49,6 +52,11 @@ pub enum Reading {
         waiting: u32,
         /// Members who are free to take a call now.
         agents_available: u32,
+        /// Members who are there: logged in and not away, whatever they are doing (on a call, being offered
+        /// one, wrapping up, or free). Those the queue status counts as anything but `away` and `logged_out`.
+        /// `agents_available` of 0 with `agents_present` above 0 is a queue where everybody is busy; both 0
+        /// is one where nobody is there.
+        agents_present: u32,
         /// How long the caller who has waited longest has waited.
         longest_wait_secs: u64,
         /// An estimate of how long a caller joining now would wait. Always `null` for now: the queue does
@@ -90,13 +98,15 @@ pub fn read(
     {
         let reading = match &destination.target {
             TransferTarget::Extension(extension) => Reading::Extension {
-                state: directory.extension_state(extension),
+                state: agent_state(directory, extension),
             },
             TransferTarget::RingGroup(members) => Reading::RingGroup {
                 available: count(
                     members
                         .iter()
-                        .filter(|member| directory.extension_available(member))
+                        .filter(|member| {
+                            agent_state(directory, member) == ExtensionState::Available
+                        })
                         .count(),
                 ),
                 size: count(members.len()),
@@ -125,6 +135,16 @@ pub fn read(
                             .members
                             .iter()
                             .filter(|member| member_available(queue, member, directory))
+                            .count(),
+                    ),
+                    agents_present: count(
+                        input
+                            .settings
+                            .members
+                            .iter()
+                            .filter(|member| {
+                                member_state(queue, member, directory, None).is_present()
+                            })
                             .count(),
                     ),
                     longest_wait_secs: input.line.longest_wait_secs,
@@ -338,6 +358,88 @@ mod tests {
     }
 
     #[test]
+    fn an_extension_bound_to_a_teams_user_reads_available_and_busy_on_a_call_and_an_unbound_one_does_not()
+     {
+        let read_one = |extension: &str, directory: &StaticDirectory| {
+            read(
+                &[destination(
+                    "colleague",
+                    TransferTarget::Extension(ExtensionId::from(extension)),
+                )],
+                None,
+                directory,
+                &BTreeMap::new(),
+            )
+            .remove(0)
+            .reading
+        };
+        let state = |state| Reading::Extension { state };
+        // 206 rings a Teams user and has no phone registered; 299 has neither a phone nor Teams.
+        let teams = live().with_teams_line("206");
+        assert_eq!(read_one("206", &teams), state(ExtensionState::Available));
+        // The cluster has the Teams user on a call.
+        let on_a_call = live()
+            .with_teams_line("206")
+            .with_extension_state("206", ExtensionState::Busy);
+        assert_eq!(read_one("206", &on_a_call), state(ExtensionState::Busy));
+        // The controls: the same number unbound is a phone that is not there, and 299 stays unavailable
+        // beside a bound 206.
+        assert_eq!(read_one("206", &live()), state(ExtensionState::Unavailable));
+        assert_eq!(read_one("299", &teams), state(ExtensionState::Unavailable));
+    }
+
+    #[test]
+    fn a_ring_group_counts_a_teams_bound_member_as_available_only_while_not_on_a_call() {
+        let group = [destination(
+            "team",
+            TransferTarget::RingGroup(vec![
+                ExtensionId::from("202"),
+                ExtensionId::from("206"),
+                ExtensionId::from("299"),
+            ]),
+        )];
+        let available = |directory: &StaticDirectory| {
+            serde_json::to_value(read(&group, None, directory, &BTreeMap::new()))
+                .expect("serialises")[0]["available"]
+                .clone()
+        };
+        // 202 is a free phone, 206 rings Teams, 299 is nothing.
+        assert_eq!(available(&live()), 1, "the control: without Teams only 202");
+        let teams = live().with_teams_line("206");
+        assert_eq!(available(&teams), 2);
+        assert_eq!(
+            available(&teams.with_extension_state("206", ExtensionState::Busy)),
+            1,
+            "a Teams user on a call is not available"
+        );
+    }
+
+    #[test]
+    fn agents_present_counts_agents_on_a_call_but_not_those_away_or_logged_out() {
+        let present = |directory: &StaticDirectory| {
+            let readings = serde_json::to_value(read(&listed(), None, directory, &queues()));
+            let queue = &readings.expect("serialises")[3];
+            (
+                queue["agents_available"].clone(),
+                queue["agents_present"].clone(),
+            )
+        };
+        // 201 is on a call, 202 and 204 are free, 203 has not logged in and 205 is not registered.
+        assert_eq!(present(&live()), (json!(2), json!(3)));
+        // 203 logging in makes one more present; the control that the logged-out one was left out.
+        let logged_in = live().with_queue_login("sales", "203");
+        assert_eq!(present(&logged_in), (json!(3), json!(4)));
+        // A break takes 202 out of both; being on a call takes 201 out of available only.
+        let on_a_break = logged_in.with_queue_pause("sales", "202");
+        assert_eq!(present(&on_a_break), (json!(2), json!(3)));
+        // Do-not-disturb is away too.
+        assert_eq!(
+            present(&live().with_do_not_disturb("204")),
+            (json!(1), json!(2))
+        );
+    }
+
+    #[test]
     fn each_kind_of_destination_reads_as_its_own_state() {
         let readings = read(&listed(), None, &live(), &queues());
         assert_eq!(
@@ -347,7 +449,7 @@ mod tests {
                 {"name": "team", "kind": "ring_group", "available": 2, "size": 3},
                 {"name": "mobile", "kind": "number", "state": "unknown"},
                 {"name": "sales", "kind": "queue", "waiting": 3, "agents_available": 2,
-                 "longest_wait_secs": 42, "expected_wait_secs": null}
+                 "agents_present": 3, "longest_wait_secs": 42, "expected_wait_secs": null}
             ])
         );
     }
