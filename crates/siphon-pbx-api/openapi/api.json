@@ -3861,6 +3861,106 @@
       }
     },
     "/operator/organisations/{id}/owned-numbers/{entry}": {
+      "patch": {
+        "summary": "Move an owned number to another trunk, relabel it, or both",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "patch_operator_organisations_id_owned_numbers_entry",
+        "security": [
+          {
+            "operatorToken": [
+              "numbers:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "entry",
+            "in": "path",
+            "required": true,
+            "description": "The id of an entry of the organisation's own numbers.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "trunk_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Move the entry to this trunk of the organisation. Left out or null: the trunk stays."
+                  },
+                  "label": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "The new label, at most 100 characters; an empty one takes the label off. Left out or null: the label stays."
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              },
+              "example": {
+                "trunk_id": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+                "label": "Reception"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The entry, moved. Its id and the flow the number is attached to are as they were. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnedNumber"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
       "delete": {
         "summary": "Take an entry out of the organisation's own numbers",
         "tags": [

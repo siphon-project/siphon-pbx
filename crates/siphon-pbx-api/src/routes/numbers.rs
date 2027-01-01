@@ -150,6 +150,28 @@ pub async fn operator_set_presented_number(
     Ok((no_store(), Json(trunk)))
 }
 
+/// Move an entry of the organisation's own numbers to another of its trunks, relabel it, or both, in one
+/// transaction ([`numbers::amend`]): the entry keeps its id and its flow, and the number is owned throughout,
+/// which deleting it and adding it again is not. From the console or with a `numbers:write` token.
+pub async fn operator_amend_owned(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path((id, entry)): Path<(String, String)>,
+    ApiJson(body): ApiJson<numbers::Amendment>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = organisation(&state, &id).await?;
+    let amended = numbers::amend(
+        &state.database,
+        Actor::Operator(&operator),
+        &tenant,
+        &OrganisationNumberId::new(entry),
+        &body,
+    )
+    .await?;
+    tracing::info!(organisation = %tenant, operator = %operator.operator_id, entry = %amended.id, "an owned number was amended by the operator");
+    Ok((no_store(), Json(amended)))
+}
+
 // ---- The operator's: numbers led to flows, and the default flow ----
 
 /// The header every answer here carries: which flow answers which number is the organisation's routing, not
