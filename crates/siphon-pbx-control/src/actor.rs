@@ -1778,8 +1778,17 @@ pub(crate) async fn run_flow(
                         calling.the_consult_transfer_failed(&outcome).await;
                         continue;
                     }
+                    // The target's answer: on this bridging dial the caller was answered long ago, so the
+                    // answered branch is the only word of it (no `ChannelStateChange` follows). Read from the
+                    // branch itself, not from `keep_branch`'s flow event, which a call reports once only.
                     Some(CallInput::Branch(branch)) if calling.consult_transfer.is_some() => {
+                        let answered = branch.ended.as_ref().is_some_and(|ended| {
+                            ended.outcome == siphon_pbx_core::calls::LegOutcome::Answered
+                        });
                         let _ = calling.keep_branch(branch, services, &tenant).await;
+                        if answered {
+                            calling.the_consult_transfer_landed().await;
+                        }
                         continue;
                     }
                     Some(CallInput::ReferTimedOut) => {
@@ -35479,6 +35488,60 @@ pub(crate) mod tests {
                 .contains(&"accept_refer_to_report_later")
         );
         assert!(at_verb(&finished, |verb| matches!(verb, Verb::Unbridge)).is_none());
+    }
+
+    /// **The target's answer arrives as the branch that took it, and that alone lands the transfer.** On a
+    /// bridging dial the caller was answered long before, so siphon-sip sends no `ChannelStateChange` to
+    /// "answered" for it: the `DialAnswered` branch is the whole of the news. Found on the live stack, where the
+    /// target picked up, the pair was bridged, and the consult phone was never told nor hung up, because only the
+    /// answer this harness scripts (`RingAnswered`) settled it. The control is the same branch ending busy: not
+    /// landed, and nothing reported as carried.
+    #[tokio::test(start_paused = true)]
+    async fn the_target_answering_as_a_dial_branch_lands_the_consult_phones_transfer() {
+        let landed = consult_phone_transfers(
+            consult_phone_presses_transfer("sip:202@office.test", false),
+            true,
+            Plan {
+                branches: vec![
+                    branch_ended("leg-1", "sip:202@office.test", LegOutcome::Answered, 200),
+                    a_bye(None),
+                ],
+                ..Plan::default()
+            },
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(
+            landed.consult_verbs,
+            vec![
+                "detach_bot",
+                "accept_refer_to_report_later",
+                "complete_refer",
+                "hangup"
+            ],
+            "the answered branch reports the transfer and releases the consult: {:?}",
+            landed.verbs
+        );
+        assert_eq!(answered_to(&landed, "complete_refer"), vec![(200, "OK")]);
+
+        let busy = consult_phone_transfers(
+            consult_phone_presses_transfer("sip:202@office.test", false),
+            true,
+            Plan {
+                branches: vec![
+                    branch_ended("leg-1", "sip:202@office.test", LegOutcome::Rejected, 486),
+                    a_bye(None),
+                ],
+                ..Plan::default()
+            },
+            Vec::new(),
+        )
+        .await;
+        assert!(
+            !answered_to(&busy, "complete_refer").contains(&(200, "OK")),
+            "a branch that did not answer reports nothing as carried: {:?}",
+            busy.consult_answers
+        );
     }
 
     /// **After the join, a REFER to an extension is carried out**: accepted for the application to carry out, the
