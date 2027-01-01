@@ -12853,7 +12853,7 @@ refer_after_join() {
   target_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf "/scenarios/$target_scenario" \
-    -i "$stack_address" -p 5142 -mi "$stack_address" -mp 6246 \
+    -i "$stack_address" -p 5142 -mi "$stack_address" -mp 6252 \
     -m 1 -timeout 150s)"
   start_warm_bot accept 2
   call_id="e2e-bot-warm-refer-$label-$run@example.invalid"
@@ -12886,7 +12886,7 @@ jq -e --arg to "$bot_refer_to" '.final_code == 200
   fail "the PBX did not record the consult phone's transfer landing"
 # The caller's audio reached the target (plain RTP at the caller, so the engine's own counter says so).
 transferred_legs="$(engine_legs_since "$engine_lines_before")"
-target_in="$(engine_leg_field "$transferred_legs" 6246 packets_out)"
+target_in="$(engine_leg_field "$transferred_legs" 6252 packets_out)"
 [ -n "$target_in" ] && [ "$target_in" -gt 0 ] ||
   fail "the caller's audio did not reach the extension the consult phone transferred it to: $transferred_legs"
 

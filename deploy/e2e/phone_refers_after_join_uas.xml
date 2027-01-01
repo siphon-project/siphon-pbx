@@ -150,9 +150,16 @@ Content-Length: 0
 ]]>
   </send>
 
-  <!-- The caller is taken off this leg while the target rings: a hold re-INVITE, when the leg is re-offered. -->
+  <!-- Either a hold re-INVITE (the caller taken off this leg while the target rings), answered and
+       waited past, or the final NOTIFY: the only message that says how the transfer went. -->
+  <label id="wait-for-the-report" />
   <recv request="INVITE" optional="true" next="hold-answer" />
-  <nop next="hold-done" />
+  <recv request="NOTIFY" timeout="40000" next="reported">
+    <action>
+      <ereg regexp="EXPECTED_SIPFRAG" search_in="body" check_it="true" assign_to="outcome" />
+      <log message="the transfer concluded: [$outcome]" />
+    </action>
+  </recv>
   <label id="hold-answer" />
   <send>
     <![CDATA[
@@ -180,16 +187,9 @@ a=fmtp:101 0-16
 ]]>
   </send>
 
-  <recv request="ACK" timeout="20000" />
-  <label id="hold-done" />
+  <recv request="ACK" timeout="20000" next="wait-for-the-report" />
+  <label id="reported" />
 
-  <!-- The final NOTIFY: the only message that says how the transfer went. -->
-  <recv request="NOTIFY" timeout="40000">
-    <action>
-      <ereg regexp="EXPECTED_SIPFRAG" search_in="body" check_it="true" assign_to="outcome" />
-      <log message="the transfer concluded: [$outcome]" />
-    </action>
-  </recv>
   <send>
     <![CDATA[
 
