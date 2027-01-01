@@ -19,6 +19,7 @@ pub mod hold;
 pub mod ids;
 pub mod model;
 pub mod numbers;
+pub mod path;
 pub mod queue;
 pub mod schedule;
 pub mod schema;

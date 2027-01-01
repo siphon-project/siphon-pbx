@@ -8,6 +8,16 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A program can read what happened to one call, while it is up and after it.** `GET /api/v1/calls/history?sip_call_id=`
+  (or `?call_id=`) at the organisation's hostname, for a token with the new scope `calls:history`, and the same at
+  `GET /operator/organisations/{organisation}/calls/history` for an operator session or an operator token with that
+  scope. It answers `{call_id, sip_call_id, state, started_at, ended_at, steps}`; each step is a phone rung, a ring
+  group, a queue, a voice bot or a number, with the extension, a name, how it ended (`no_answer`, `busy`,
+  `unavailable`, `failover`, `answered`, ...; null for the step the call is in) and when. A call that is up is read
+  from its call on whichever node carries it, a finished one from its record, so the answer has one shape either
+  side of the end. The steps come from the flow's trace, whose `entered` lines now carry what the block is (an older
+  trace still gives kinds and outcomes). Another organisation's call is not found. Migration 0173 adds the scope to
+  both token kinds (contracting: `compatible_from` 173).
 - **An operator token can set the number a trunk presents.** `PUT /operator/organisations/{id}/trunks/{trunk_id}/presented-number`
   (scope `trunks:write`) takes `{"presented_number": "+15550140"}`, or null for the carrier's choice, and is the
   console's own write: a number the trunk does not hold among its own is refused 422. The trunk reads it as

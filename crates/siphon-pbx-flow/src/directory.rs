@@ -159,6 +159,12 @@ impl OwnedNumbers {
 pub trait Directory {
     /// Whether the extension exists.
     fn has_extension(&self, extension: &ExtensionId) -> bool;
+    /// The extension's own name ("Front desk"), when it has one. A call's history names the phone it rang
+    /// with it.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer "no name" for everybody, and the history would name nobody.
+    fn extension_name(&self, extension: &ExtensionId) -> Option<&str>;
     /// Whether the extension can take a call right now. Unknown extensions are unavailable.
     fn extension_state(&self, extension: &ExtensionId) -> ExtensionState;
     /// Whether the extension is registered and free.
@@ -496,6 +502,7 @@ pub struct MailboxSettings {
 pub struct StaticDirectory {
     extensions: BTreeMap<ExtensionId, ExtensionState>,
     extension_mailboxes: BTreeMap<ExtensionId, MailboxId>,
+    extension_names: BTreeMap<ExtensionId, String>,
     prompts: BTreeMap<PromptId, u64>,
     mailboxes: BTreeMap<MailboxId, MailboxSettings>,
     schedules: BTreeMap<ScheduleId, Schedule>,
@@ -554,6 +561,16 @@ impl StaticDirectory {
         state: ExtensionState,
     ) -> Self {
         self.extensions.insert(extension.into(), state);
+        self
+    }
+
+    /// Give an extension its own name.
+    pub fn with_extension_name(
+        mut self,
+        extension: impl Into<ExtensionId>,
+        name: impl Into<String>,
+    ) -> Self {
+        self.extension_names.insert(extension.into(), name.into());
         self
     }
 
@@ -819,6 +836,10 @@ impl StaticDirectory {
 impl Directory for StaticDirectory {
     fn has_extension(&self, extension: &ExtensionId) -> bool {
         self.extensions.contains_key(extension)
+    }
+
+    fn extension_name(&self, extension: &ExtensionId) -> Option<&str> {
+        self.extension_names.get(extension).map(String::as_str)
     }
 
     fn extension_state(&self, extension: &ExtensionId) -> ExtensionState {

@@ -1113,6 +1113,30 @@ pub async fn linked_to(database: &Database, viewer: &Viewer, root: &str) -> Resu
     with_legs(&*connection, viewer, calls).await
 }
 
+/// The call `id` of `tenant` once it is over, whoever placed it or took it: `NotFound` for one of another
+/// organisation, one still in progress and an id that is no UUID alike.
+pub async fn by_id(database: &Database, tenant: &TenantId, id: &str) -> Result<Call> {
+    if !is_uuid(id) {
+        return Err(Error::NotFound("call"));
+    }
+    let sql = format!(
+        "{}
+         WHERE calls.tenant_id = $1::text::uuid AND calls.id = $3::text::uuid",
+        select_calls(2)
+    );
+    let connection = database.get().await?;
+    let member: Option<&str> = None;
+    let rows = connection
+        .query(sql.as_str(), &[&tenant.as_str(), &member, &id])
+        .await?;
+    let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
+    with_legs(&*connection, &Viewer::Everything(tenant.clone()), calls)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(Error::NotFound("call"))
+}
+
 /// The call `id` of `tenant` that the API token `token` placed, once it is over.
 ///
 /// **Only a call that token placed**: a token able to place calls reads back what became of its own and of

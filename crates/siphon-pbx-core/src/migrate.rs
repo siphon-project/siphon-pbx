@@ -1491,6 +1491,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 170,
         sql: include_str!("../migrations/0172_teams_line_extension.sql"),
     },
+    Migration {
+        version: 173,
+        name: "calls history scope",
+        // **Contracting.** The release before this reads a token's scopes into a closed enum that refuses one
+        // it does not know, so a token carrying the new scope fails its whole token list there.
+        compatible_from: 173,
+        sql: include_str!("../migrations/0173_calls_history_scope.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

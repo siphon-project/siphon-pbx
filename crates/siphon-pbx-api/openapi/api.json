@@ -3,7 +3,7 @@
   "info": {
     "title": "siphon-pbx API",
     "version": "1",
-    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call; an operator token with `calls:originate` does the same at `POST /operator/organisations/{id}/calls`) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow), and `POST` and `DELETE /calls/live/{id}/translation` (it switches a live call's translation on and off), and `GET /cdrs` (it pulls its call detail records by cursor), and `GET /queues/status` (it reads how its queues are doing right now), and `GET /calls/live` (it reads the calls that are up), and `GET /calls/events` (it follows its calls and queues as a server-sent events stream), and `GET /queues/{id}/agents` and `PUT /queues/{id}/agents/{number}` (it reads who is logged in to a queue, and logs them in and out). They are on the organisation's own hostname and take an organisation API token with the `calls:originate`, `calls:web`, `calls:translate`, `cdrs:read`, `queues:read`, `calls:live`, `calls:events` or `queues:agents` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
+    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call; an operator token with `calls:originate` does the same at `POST /operator/organisations/{id}/calls`) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow), and `POST` and `DELETE /calls/live/{id}/translation` (it switches a live call's translation on and off), and `GET /cdrs` (it pulls its call detail records by cursor), and `GET /queues/status` (it reads how its queues are doing right now), and `GET /calls/live` (it reads the calls that are up), and `GET /calls/events` (it follows its calls and queues as a server-sent events stream), and `GET /calls/history` (it reads what happened to one call, while it is up and after it), and `GET /queues/{id}/agents` and `PUT /queues/{id}/agents/{number}` (it reads who is logged in to a queue, and logs them in and out). They are on the organisation's own hostname and take an organisation API token with the `calls:originate`, `calls:web`, `calls:translate`, `cdrs:read`, `queues:read`, `calls:live`, `calls:events`, `calls:history` or `queues:agents` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
   },
   "servers": [
     {
@@ -6916,6 +6916,116 @@
         }
       }
     },
+    "/operator/organisations/{id}/calls/history": {
+      "get": {
+        "summary": "Read what happened to one call of an organisation",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_calls_history",
+        "description": "As `GET /calls/history` on the organisation's own hostname, for the organisation named in the path. What happened to one call, as the steps it went through, oldest first: who was rung, which queue held the caller, which voice bot took them, and how each ended. The same shape while the call is up (`state` `in_progress`, read from the call itself on whichever node carries it) and after it (`state` `ended`, read from its record). A step has a `kind` (`extension`, `ring_group`, `queue`, `voice_bot` or `number`; a client ignores a kind it does not know), the `extension` it rang (for a ring group or a queue, the one that answered) and a `name`, an `outcome` and when it `started_at` and `ended_at`. `outcome` is the port the block was left by (`no_answer`, `busy`, `unavailable`, `failover`, ...), `answered` when a phone or an agent took the call, and `abandoned` or `ended` when the caller was gone first; it is null for the step the call is in now. An extension that could not be rung (do not disturb, not registered) is a step with `unavailable`. A call recorded before steps were written with their names has its kinds and outcomes without `extension` and `name`. A Call-ID that was reused names the newest call. A call of another organisation is `404`, as one that does not exist is. `502` (`node_unreachable`) when the call may be on a node that did not answer. Needs the `calls:history` scope.",
+        "security": [
+          {
+            "operatorToken": [
+              "calls:history"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "sip_call_id",
+            "in": "query",
+            "required": false,
+            "description": "The call's SIP Call-ID: the `call_id` a voice bot's brief and a Prepare request carry. Exactly one of `sip_call_id` and `call_id`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "call_id",
+            "in": "query",
+            "required": false,
+            "description": "The call's own id, the one its call detail record is written under (`call_id` on the call events). Exactly one of `sip_call_id` and `call_id`.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The call's history.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallHistory"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "502": {
+            "description": "`node_unreachable`: the call may be on a node that did not answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "node_unreachable"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/operator/organisations/{id}/calls/{call_id}": {
       "get": {
         "summary": "Read what became of a call an operator placed",
@@ -9310,6 +9420,112 @@
         }
       }
     },
+    "/calls/history": {
+      "get": {
+        "summary": "Read what happened to one call, while it is up and after it",
+        "tags": [
+          "calls"
+        ],
+        "operationId": "get_calls_history",
+        "description": "What happened to one call, as the steps it went through, oldest first: who was rung, which queue held the caller, which voice bot took them, and how each ended. The same shape while the call is up (`state` `in_progress`, read from the call itself on whichever node carries it) and after it (`state` `ended`, read from its record). A step has a `kind` (`extension`, `ring_group`, `queue`, `voice_bot` or `number`; a client ignores a kind it does not know), the `extension` it rang (for a ring group or a queue, the one that answered) and a `name`, an `outcome` and when it `started_at` and `ended_at`. `outcome` is the port the block was left by (`no_answer`, `busy`, `unavailable`, `failover`, ...), `answered` when a phone or an agent took the call, and `abandoned` or `ended` when the caller was gone first; it is null for the step the call is in now. An extension that could not be rung (do not disturb, not registered) is a step with `unavailable`. A call recorded before steps were written with their names has its kinds and outcomes without `extension` and `name`. A Call-ID that was reused names the newest call. A call of another organisation is `404`, as one that does not exist is. `502` (`node_unreachable`) when the call may be on a node that did not answer. The route takes an API token only, never a console session.",
+        "security": [
+          {
+            "apiToken": [
+              "calls:history"
+            ]
+          }
+        ],
+        "servers": [
+          {
+            "url": "/api/v1",
+            "description": "The organisation's own hostname, for example https://office.example.com/api/v1, never the operator address."
+          }
+        ],
+        "parameters": [
+          {
+            "name": "sip_call_id",
+            "in": "query",
+            "required": false,
+            "description": "The call's SIP Call-ID: the `call_id` a voice bot's brief and a Prepare request carry. Exactly one of `sip_call_id` and `call_id`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "call_id",
+            "in": "query",
+            "required": false,
+            "description": "The call's own id, the one its call detail record is written under (`call_id` on the call events). Exactly one of `sip_call_id` and `call_id`.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The call's history.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallHistory"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "502": {
+            "description": "`node_unreachable`: the call may be on a node that did not answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "node_unreachable"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/queues/status": {
       "get": {
         "summary": "Read how the organisation's queues are doing right now",
@@ -10831,7 +11047,7 @@
       "operatorToken": {
         "type": "http",
         "scheme": "bearer",
-        "description": "An operator token (`spbx_op_...`) sent as `Authorization: Bearer`, with no cookie, no `Origin` and no `X-Requested-With`. Each operation names the scope it needs. Scopes: organisations:read, organisations:write, voice-bot:write, organisations:bots (an organisation's own voice bots, secret included), trunks:read, trunks:write, trunks:secrets (used beside trunks:write, opens no route of its own), extensions:read, extensions:write, extensions:credentials, numbers:read, numbers:write, flows:write, calls:web (ask for web-call tokens, which cost the organisation calls), cdrs:read (pull every organisation's call detail records)."
+        "description": "An operator token (`spbx_op_...`) sent as `Authorization: Bearer`, with no cookie, no `Origin` and no `X-Requested-With`. Each operation names the scope it needs. Scopes: organisations:read, organisations:write, voice-bot:write, organisations:bots (an organisation's own voice bots, secret included), trunks:read, trunks:write, trunks:secrets (used beside trunks:write, opens no route of its own), extensions:read, extensions:write, extensions:credentials, numbers:read, numbers:write, flows:write, calls:web (ask for web-call tokens, which cost the organisation calls), cdrs:read (pull every organisation's call detail records), calls:history (read what happened to one call of an organisation)."
       },
       "apiToken": {
         "type": "http",
@@ -15673,6 +15889,104 @@
               "null"
             ],
             "description": "The voice bot holding the call's audio now, by its id."
+          }
+        }
+      },
+      "CallStep": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "name",
+          "outcome",
+          "started_at",
+          "ended_at"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`extension`, `ring_group`, `queue`, `voice_bot` or `number`. A client ignores a kind it does not know."
+          },
+          "extension": {
+            "type": "string",
+            "description": "The extension the step rang; for a ring group or a queue, the one that answered. Left out when there is none."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The extension's or the queue's own name, else the block's label in the flow editor."
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The port the block was left by, `answered`, `abandoned` or `ended`; null for the step the call is in now."
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Null for the step the call is in now."
+          }
+        }
+      },
+      "CallHistory": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "call_id",
+          "sip_call_id",
+          "state",
+          "started_at",
+          "ended_at",
+          "steps"
+        ],
+        "properties": {
+          "call_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The call's own id. Null for a call that is up and was never given one."
+          },
+          "sip_call_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "in_progress",
+              "ended"
+            ]
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Null while the call is up."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CallStep"
+            },
+            "description": "Oldest first."
           }
         }
       },

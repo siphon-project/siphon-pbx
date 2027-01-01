@@ -159,6 +159,12 @@ pub const ROUTES: &[TokenRoute] = &[
         path: "/calls/events",
         scope: Scope::CallsEvents,
     },
+    // A token and nothing else, as the events: see `call_history::ReadingHistory`.
+    TokenRoute {
+        method: "GET",
+        path: "/calls/history",
+        scope: Scope::CallsHistory,
+    },
     // These two also take a session in the queues section: see `queue_agents::ManagingAgents`.
     TokenRoute {
         method: "GET",

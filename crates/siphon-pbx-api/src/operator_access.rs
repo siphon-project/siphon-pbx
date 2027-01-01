@@ -17,7 +17,8 @@
 //! every organisation's live calls; the audit log; and the captures, which are every organisation's SIP.
 //!
 //! A token is never accepted on an organisation's own hostname at all: those routes resolve who is asking
-//! from the organisation's sessions only, so an operator token reads no organisation's calls, recordings,
+//! from the organisation's sessions only, so an operator token reads no organisation's calls (the history of one call, which names no audio or words, is the
+//! exception that has a scope of its own, at the operator address), recordings,
 //! transcripts or voicemail there. A token reaches an organisation's secrets only through a secret scope
 //! (`trunks:secrets`, `extensions:credentials`): `trunks:secrets` no row of [`ROUTES`] names, it is checked in
 //! the write that would set or move one; `extensions:credentials` is a row's scope, and is checked in the
@@ -80,6 +81,7 @@ const PROMPTS_READ: Access = Access::Token(Scope::PromptsRead);
 const PROMPTS_WRITE: Access = Access::Token(Scope::PromptsWrite);
 const QUEUES_READ: Access = Access::Token(Scope::QueuesRead);
 const QUEUES_AGENTS: Access = Access::Token(Scope::QueuesAgents);
+const CALLS_HISTORY: Access = Access::Token(Scope::CallsHistory);
 const SESSION: Access = Access::Session;
 const OPEN: Access = Access::Open;
 
@@ -573,6 +575,12 @@ pub const ROUTES: &[Route] = &[
         "PUT",
         "/operator/organisations/{id}/queues/{queue_id}/agents/{number}",
         QUEUES_AGENTS,
+    ),
+    // What happened to one call of an organisation, while it is up and after it: a program's read-only scope.
+    route(
+        "GET",
+        "/operator/organisations/{id}/calls/history",
+        CALLS_HISTORY,
     ),
     route("POST", "/operator/cdr-deliveries/{id}/resend", SESSION),
     route("POST", "/operator/cdr-deliveries/resend-from", SESSION),

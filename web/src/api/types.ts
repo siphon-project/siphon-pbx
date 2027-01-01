@@ -1536,7 +1536,8 @@ export type ApiTokenScope =
   | "queues:read"
   | "calls:live"
   | "queues:agents"
-  | "calls:events";
+  | "calls:events"
+  | "calls:history";
 
 /** An API token as the list shows it: never the token itself. */
 export interface ApiToken {
@@ -1586,7 +1587,8 @@ export type OperatorTokenScope =
   | "prompts:read"
   | "prompts:write"
   | "queues:read"
-  | "queues:agents";
+  | "queues:agents"
+  | "calls:history";
 
 /** An operator token as the list shows it: never the token itself. It acts as the operator who issued it. */
 export interface OperatorToken {
@@ -2893,7 +2895,9 @@ export type TransferVerdict =
 export type QueueExit = "answered" | "abandoned" | "failed_over" | "broke_out" | "ended";
 
 export type Step =
-  | { step: "entered"; block: string }
+  /** `target` says what the block is as a step of the call's history (who it rings, which queue it holds the
+   *  caller in), for a block that is one; left out for one that only routes, and on a line written before it. */
+  | { step: "entered"; block: string; target?: { kind: string; extension?: string; name?: string } }
   | { step: "left"; port: string; reason: string }
   | { step: "note"; text: string }
   | { step: "connected"; extension: string }

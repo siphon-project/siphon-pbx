@@ -98,6 +98,9 @@ impl From<LiveCall> for LiveCallView {
             answered_at,
             translation,
             bot,
+            // The call's history has its own read (`GET /calls/history`), which this list does not repeat.
+            call_id: _,
+            steps: _,
         } = call;
         Self {
             id,

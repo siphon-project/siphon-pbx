@@ -140,6 +140,8 @@ mod tests {
             answered_at: None,
             translation: crate::live_call_registry::TranslationState::Off,
             bot: None,
+            call_id: None,
+            steps: Vec::new(),
         }
     }
 

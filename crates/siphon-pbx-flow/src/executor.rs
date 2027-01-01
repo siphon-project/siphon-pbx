@@ -1170,8 +1170,14 @@ pub enum QueueExit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum Step {
-    /// The call entered a block.
-    Entered { block: &'static str },
+    /// The call entered a block. `target` says what the block is as a step of the call's history (who it rings,
+    /// which queue it holds the caller in), for a block that is one: see [`crate::path`]. Left out of a trace
+    /// line for a block that only routes, and of every line written before it existed.
+    Entered {
+        block: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<crate::path::StepTarget>,
+    },
     /// The call was handed to another flow, `version` of it, and carries on from that flow's entry. Every
     /// line after this one, until the next of these, names a block of that flow rather than the one the
     /// call came in on, and a call that was never handed over has none. A line of its own rather than a
@@ -2075,6 +2081,7 @@ impl CallExecutor {
                 Some(&node.id),
                 Step::Entered {
                     block: node.block.kind().as_str(),
+                    target: crate::path::StepTarget::of(node, directory),
                 },
             );
             // Which phone was ringing when the call arrived at this block, before the block itself has

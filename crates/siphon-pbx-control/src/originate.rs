@@ -2125,6 +2125,8 @@ impl Run<'_> {
             translation: siphon_pbx_core::live_call_registry::TranslationState::Off,
             // An extension rung for a placed call: no voice bot holds its audio.
             bot: None,
+            call_id: None,
+            steps: Vec::new(),
         }
     }
 

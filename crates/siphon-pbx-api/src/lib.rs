@@ -370,6 +370,10 @@ fn cluster_calls_router() -> Router<AppState> {
         .route("/cluster/calls/live", get(cluster_calls::list_here))
         .route("/cluster/calls/live/end", post(cluster_calls::end_here))
         .route(
+            "/cluster/calls/live/history",
+            post(cluster_calls::history_here),
+        )
+        .route(
             "/cluster/calls/live/translation",
             post(cluster_calls::translate_here),
         )
@@ -926,6 +930,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/operator/organisations/{id}/calls",
             post(routes::placed_calls::operator_originate),
+        )
+        .route(
+            "/operator/organisations/{id}/calls/history",
+            get(routes::call_history::operator_read),
         )
         .route(
             "/operator/organisations/{id}/calls/{call_id}",
@@ -1743,6 +1751,8 @@ pub fn router(state: AppState) -> Router {
         .route("/calls/live", get(routes::live_calls::list))
         // The same events as they happen, as a server-sent events stream, for a token with `calls:events`.
         .route("/calls/events", get(routes::call_events::stream))
+        // What happened to one call, while it is up and after it, for a token with `calls:history`.
+        .route("/calls/history", get(routes::call_history::read))
         .route(
             "/calls/live/{id}/hang-up",
             post(routes::live_calls::hang_up),

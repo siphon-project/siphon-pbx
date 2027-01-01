@@ -7,6 +7,7 @@ pub mod arnacon;
 pub mod audit;
 pub mod branding;
 pub mod call_events;
+pub mod call_history;
 pub mod calls;
 pub mod captures;
 pub mod carrier_networks;
