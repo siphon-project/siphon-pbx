@@ -12873,7 +12873,7 @@ refer_after_join() {
 }
 
 refused_lines_before="$(logged siphon-pbx "the phone of a warm transfer's consult asked to transfer and it was declined")"
-refer_after_join carried phone_refers_after_join_uas.xml phone_answers_bridged_uas.xml 'SIP/2\\.0 200'
+refer_after_join carried phone_refers_after_join_uas.xml phone_answers_late_bridged_uas.xml 'SIP/2\\.0 200'
 record="$(call_record "$call_id")"
 # The positive case: carried out, not declined, and the call kept as one the caller was transferred on.
 jq -e --arg to "$bot_refer_to" '.final_code == 200
