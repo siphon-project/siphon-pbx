@@ -20,7 +20,7 @@ use crate::actor::CallInput;
 use crate::control::{
     BotLeg, CallControl, CallerOrigin, HoldSource, ImsLeg, NodeLeg, OutboundLeg, PresentedCaller,
     RecordedSide, RecordingFuture, RecordingKind, RingTarget, SourcePlacement, TeamsCaller,
-    TeamsHop, TeamsLeg, TeeShape, VerbError, VerbFuture, WhenAnswered,
+    TeamsHop, TeamsLeg, TeeShape, TransferVia, VerbError, VerbFuture, WhenAnswered,
 };
 use crate::legs::{Branch, BranchEnd};
 use siphon_pbx_core::call_join::JoinParty;
@@ -85,6 +85,41 @@ impl LiveCall {
             call,
             teams: std::sync::OnceLock::new(),
             reached_at: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Put a transfer's new leg in the place of the party it replaces, by the verb `via` names.
+    ///
+    /// Accepting a REFER and replacing the callee are one machinery (siphon-sip's `replace_peer` runs the
+    /// same one with no REFER on the wire), taking the same target, media profile and identity arguments, so
+    /// each way of reaching a target is built once and handed here.
+    async fn place_a_transfer(
+        &self,
+        via: TransferVia,
+        target: TransferTarget,
+        profile: &str,
+        dial: TransferDial,
+    ) -> Result<(), VerbError> {
+        match via {
+            TransferVia::AcceptingTheRefer => self
+                .call
+                .accept_refer_dialling(Some(&target), Some(TERMINATE), Some(profile), &dial)
+                .await
+                .map_err(verb_error),
+            // The reply says the INVITE is on the wire and nothing more: `PeerReplaced` or `ReplaceFailed`
+            // says how it went, and reaches the call's actor as an event.
+            TransferVia::ReplacingTheCallee => self
+                .call
+                .replace_peer_dialling(
+                    &target,
+                    None,
+                    Some(profile),
+                    Some(REPLACEMENT_RING_SECS),
+                    &dial,
+                )
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error),
         }
     }
 
@@ -574,17 +609,16 @@ impl CallControl for LiveCall {
         presented: Option<PresentedCaller>,
         survivor: CallerOrigin,
         browser_only: bool,
+        via: TransferVia,
     ) -> VerbFuture<'_> {
         Box::pin(async move {
-            self.call
-                .accept_refer_dialling(
-                    Some(&TransferTarget::Aor(aor)),
-                    Some(TERMINATE),
-                    Some(transfer_to_phone_profile(survivor, browser_only)),
-                    &transfer_dial_to_a_phone(presented.as_ref()),
-                )
-                .await
-                .map_err(verb_error)
+            self.place_a_transfer(
+                via,
+                TransferTarget::Aor(aor),
+                transfer_to_phone_profile(survivor, browser_only),
+                transfer_dial_to_a_phone(presented.as_ref()),
+            )
+            .await
         })
     }
 
@@ -593,46 +627,69 @@ impl CallControl for LiveCall {
         leg: NodeLeg,
         presented: Option<PresentedCaller>,
         survivor: CallerOrigin,
+        via: TransferVia,
     ) -> VerbFuture<'_> {
         Box::pin(async move {
-            self.call
-                .accept_refer_dialling(
-                    Some(&TransferTarget::Uri(leg.uri.clone())),
-                    Some(TERMINATE),
-                    Some(node_profile(survivor, false)),
-                    &transfer_dial_to_a_node(&leg, presented.as_ref()),
-                )
-                .await
-                .map_err(verb_error)
+            self.place_a_transfer(
+                via,
+                TransferTarget::Uri(leg.uri.clone()),
+                node_profile(survivor, false),
+                transfer_dial_to_a_node(&leg, presented.as_ref()),
+            )
+            .await
         })
     }
 
-    fn accept_refer_out(&self, leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
+    fn accept_refer_out(
+        &self,
+        leg: OutboundLeg,
+        survivor: CallerOrigin,
+        via: TransferVia,
+    ) -> VerbFuture<'_> {
         Box::pin(async move {
             refuse_a_breakout(survivor, std::slice::from_ref(&leg))?;
             let profile = outbound_profile(survivor, leg.carrier_media, self.teams.get().is_some());
+            self.place_a_transfer(
+                via,
+                TransferTarget::Uri(leg.uri.clone()),
+                profile,
+                transfer_dial_to_a_carrier(&leg),
+            )
+            .await
+        })
+    }
+
+    fn accept_refer_to_teams(
+        &self,
+        leg: TeamsLeg,
+        survivor: CallerOrigin,
+        via: TransferVia,
+    ) -> VerbFuture<'_> {
+        Box::pin(async move {
+            let hop = leg.first_hop();
+            self.place_a_transfer(
+                via,
+                TransferTarget::Uri(hop.uri.clone()),
+                teams_profile(survivor),
+                transfer_dial_to_teams(&leg),
+            )
+            .await
+        })
+    }
+
+    fn accept_refer_to_report_later(&self, timeout_secs: u32) -> VerbFuture<'_> {
+        Box::pin(async move {
             self.call
-                .accept_refer_dialling(
-                    Some(&TransferTarget::Uri(leg.uri.clone())),
-                    Some(TERMINATE),
-                    Some(profile),
-                    &transfer_dial_to_a_carrier(&leg),
-                )
+                .accept_refer_controller(Some(timeout_secs))
                 .await
                 .map_err(verb_error)
         })
     }
 
-    fn accept_refer_to_teams(&self, leg: TeamsLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
+    fn complete_refer(&self, code: u16, reason: String) -> VerbFuture<'_> {
         Box::pin(async move {
-            let hop = leg.first_hop();
             self.call
-                .accept_refer_dialling(
-                    Some(&TransferTarget::Uri(hop.uri.clone())),
-                    Some(TERMINATE),
-                    Some(teams_profile(survivor)),
-                    &transfer_dial_to_teams(&leg),
-                )
+                .complete_refer(code, Some(&reason))
                 .await
                 .map_err(verb_error)
         })
@@ -743,6 +800,12 @@ const RINGBACK: &str = "ringback";
 /// it out, which is exactly the division of labour this feature wants: we decide where the call goes
 /// and what it shows, siphon-sip moves the parties.
 const TERMINATE: &str = "terminate";
+
+/// How long a transfer placed by replacing the callee rings its target, in seconds: the longest a phone is
+/// left ringing for a transfer the owning node is holding the other node's REFER for. A phone is rung for
+/// 30 seconds by default; this is longer than that and shorter than the wait for the owner's answer
+/// ([`siphon_pbx_core::live_call_registry::TRANSFER_ANSWER_DEADLINE`]).
+const REPLACEMENT_RING_SECS: u32 = 45;
 
 /// What a transfer to one of the organisation's own phones presents, and nothing else.
 ///

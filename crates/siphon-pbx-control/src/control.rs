@@ -234,6 +234,19 @@ pub enum WhenAnswered {
 pub type VerbFuture<'a> = Pin<Box<dyn Future<Output = Result<(), VerbError>> + Send + 'a>>;
 pub type RecordingFuture<'a> = Pin<Box<dyn Future<Output = Result<String, VerbError>> + Send + 'a>>;
 
+/// How a transfer's new leg is put in the place of the party it replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferVia {
+    /// The party's own REFER is pending on this call and is accepted (`accept_refer`): siphon-sip answers
+    /// it, dials the target and reports the outcome to the referrer on the REFER's subscription. A phone of
+    /// this node's own, or the caller, asking.
+    AcceptingTheRefer,
+    /// No REFER is pending here: the phone asked on another node, which asked this one. The party is
+    /// replaced by the target the same way (`replace_peer`), minus the `202` and the NOTIFYs, which are
+    /// the other node's to send.
+    ReplacingTheCallee,
+}
+
 /// What the adapter can do to one handed-over call.
 pub trait CallControl: Send + Sync + 'static {
     /// The control plane's own name for this call's leg: the address every verb for it is sent to.
@@ -632,6 +645,7 @@ pub trait CallControl: Send + Sync + 'static {
         presented: Option<PresentedCaller>,
         survivor: CallerOrigin,
         browser_only: bool,
+        via: TransferVia,
     ) -> VerbFuture<'_>;
     /// Carry out the transfer a phone asked for to an extension whose phones are registered **only on
     /// another node**: the new leg goes to that node's siphon-sip as a `{uri}` target with the signed hop
@@ -649,6 +663,7 @@ pub trait CallControl: Send + Sync + 'static {
         leg: NodeLeg,
         presented: Option<PresentedCaller>,
         survivor: CallerOrigin,
+        via: TransferVia,
     ) -> VerbFuture<'_>;
     /// Carry out the transfer a phone asked for by placing the call out through `leg`, and hand the
     /// call's other party to it.
@@ -666,14 +681,37 @@ pub trait CallControl: Send + Sync + 'static {
     ///
     /// One leg, not a hunt: the control plane's transfer takes a single target, so a flow naming
     /// several trunks is tried at the first that resolves. The caller says so in its log.
-    fn accept_refer_out(&self, leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_>;
+    fn accept_refer_out(
+        &self,
+        leg: OutboundLeg,
+        survivor: CallerOrigin,
+        via: TransferVia,
+    ) -> VerbFuture<'_>;
     /// Carry out the transfer a phone asked for to an extension bound to a Microsoft Teams user: the new
     /// leg goes to the Teams user through Microsoft's first proxy, as a ring of several people reaches one
     /// (see [`TeamsLeg`]), with the organisation's derived trunk as the Contact host Microsoft finds the
     /// customer tenant by, the leg's own identity ([`TeamsLeg::identity`]) and the Teams media profile picked
     /// by where the party that stays came from. The extension's registrar address has no contact for it,
     /// which is why [`Self::accept_refer_to_aor`] cannot serve it.
-    fn accept_refer_to_teams(&self, leg: TeamsLeg, survivor: CallerOrigin) -> VerbFuture<'_>;
+    fn accept_refer_to_teams(
+        &self,
+        leg: TeamsLeg,
+        survivor: CallerOrigin,
+        via: TransferVia,
+    ) -> VerbFuture<'_>;
+    /// Accept the REFER a phone is waiting on **without placing anything**, to carry the transfer out
+    /// elsewhere and report on it (`accept_refer` in `controller` mode): siphon-sip answers `202`, sends the
+    /// referrer the first NOTIFY (`100 Trying`) and waits up to `timeout_secs` for [`Self::complete_refer`].
+    /// Past it siphon-sip reports `503` to the referrer itself.
+    ///
+    /// What a node does for a phone it rang for another node's call, whose transfer the owning node judges
+    /// and places: this buys the time that takes, past siphon-sip's three-second decision deadline.
+    fn accept_refer_to_report_later(&self, timeout_secs: u32) -> VerbFuture<'_>;
+    /// Report how a REFER accepted with [`Self::accept_refer_to_report_later`] went: the NOTIFY that ends the
+    /// referrer's subscription, `code` being the status in its sipfrag (a `2xx` for a transfer that
+    /// happened). Refused `not_found` once the referrer's leg is gone, so the report goes **before** the leg
+    /// is released.
+    fn complete_refer(&self, code: u16, reason: String) -> VerbFuture<'_>;
     /// Take the bot off the call and put the caller back on the media engine's own pipeline, so prompts,
     /// keypresses, recording and a dial work on it again.
     ///

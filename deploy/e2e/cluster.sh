@@ -41,6 +41,13 @@
 #       other node                       the second: the transfer goes through the second node's hop and the
 #                                        caller's audio crosses both engines; 204, on the first node, is the
 #                                        control and takes no hop.
+#   B6  a phone on the other node     a carrier-style caller on the first node rings 202, registered on the second
+#       transfers the call               node; 202 answers and REFERs to 204 (first node). The second node accepts
+#                                        the REFER (202, NOTIFY 100) and asks the first, which judges it and
+#                                        replaces its leg to 202 with 204: 204 rings with the caller, 202's leg is
+#                                        released, the record holds the answered transfer leg, and neither node
+#                                        logs the transfer as declined. B4 is the control: the same transfer from a
+#                                        phone on the node that owns the call.
 #   B5  a bot's warm consult of an      the same shape with a voice bot: the bot asks for a warm transfer to 202
 #       extension on the other node      (second node) and then to 204 (first node). The consult is an originate
 #                                        the first node places itself, so it carries the signed hop to the
@@ -233,6 +240,7 @@ for scenario in register_uac.xml invite_out_nat_uac.xml phone_answers_uas.xml \
   stub_translator.py stub_transcriber.py invite_queue_waits_uac.xml invite_queue_waits_long_uac.xml queue_agent_counter.py \
   invite_transferred_uac.xml invite_transferred_challenged_uac.xml invite_transferred_unchallenged_uac.xml carrier_strict_media_uas.xml \
   invite_transferred_refused_uac.xml carrier_consult_hung_up_uas.xml phone_transfers_uas.xml \
+  phone_transfers_through_a_hop_uas.xml \
   invite_digest_answered_uac.xml; do
   cp "$here/$scenario" "$work/scenarios/$scenario"
 done
@@ -1642,6 +1650,76 @@ sleep 2
   fail "a transfer to 204, registered on the first node, was served as a hop by the second"
 
 step "a blind transfer to an extension registered on the other node goes through that node, and to one here does not: passed"
+
+# ── B6: a phone on the other node transfers the call ────────────────────────────────────────────────────
+
+step "B6: a call the first node owns, answered by 202 on the second, is transferred by 202 to 204 on the first"
+# The REFER lands on the second node, whose controller holds no flow for the call. It accepts the REFER to report
+# on later and asks the first node, which judges the transfer as it would a phone of its own and replaces its leg to
+# 202 with 204. Before this the second node refused every such REFER 603. B4 above is the control: the same
+# transfer from a phone on the node that owns the call.
+b6_number="+15550118"
+api_call POST /trunks/numbers "$(jq -cn --arg number "$b6_number" '{from: $number}')" >/dev/null ||
+  fail "$b6_number was not added to the organisation's numbers"
+b6_flow="$(api_call POST /flows '{"name": "Transfer line through the other node"}' | jq -r .id)"
+api_call PUT "/flows/$b6_flow/draft" "$(jq -cn --arg number "$b6_number" '{revision: 1, flow: {
+  name: "Transfer line through the other node",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: [$number]}},
+    {id: "desk", position: {x: 200, y: 0}, block: {type: "ring_extension", extension: "202", timeout_secs: 30}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "desk"},
+    {from: "desk", port: "no_answer", to: "bye"},
+    {from: "desk", port: "busy", to: "bye"},
+    {from: "desk", port: "unavailable", to: "bye"}
+  ]}}')" | jq -e '.validation.issues == []' >/dev/null || fail "the flow of B6 does not validate"
+api_call POST "/flows/$b6_flow/publish" '{"revision": 2}' | jq -e '.result == "published"' >/dev/null ||
+  fail "the flow of B6 was not published"
+b6_placed_before="$(first_pbx_log | grep -c 'a phone asked to transfer this call and the transfer was placed' || true)"
+b6_asked_before="$(second_pbx_log | grep -c 'asking the node that owns the call' || true)"
+b6_declined_before="$(first_pbx_log | grep -c 'a phone asked to transfer this call and it was declined' || true)"
+b6_refused_before="$(second_pbx_log | grep -c 'so the transfer is refused' || true)"
+sed -e "s#REFER_TARGET#sip:204@office.test#" \
+  "$here/phone_transfers_through_a_hop_uas.xml" >"$work/scenarios/phone_transfers_through_a_hop_to_204.xml"
+b6_transferor="$(sipp_detached -sf /scenarios/phone_transfers_through_a_hop_to_204.xml \
+  -i "$second_address" -p 5081 -mi "$second_address" -mp 6081 -m 1 -timeout 120s)"
+b6_target="$(sipp_detached -sf /scenarios/phone_answers_uas.xml \
+  -i "$first_address" -p 5072 -mi "$first_address" -mp 6072 -m 1 -timeout 120s)"
+b6_call_id="cluster-b6-$(date +%s%N)@example.invalid"
+sipp -sf /scenarios/invite_transferred_uac.xml -i "$first_address" -p 5086 -mi "$first_address" -mp 6086 \
+  -s "$b6_number" -cid_str "$b6_call_id" -m 1 -timeout 90s -timeout_error "$first_address:5060" \
+  >"$work/sipp-b6.log" 2>&1 || {
+  tail -n 40 "$work/sipp-b6.log" >&2
+  docker logs "$b6_transferor" 2>&1 | tail -n 40 >&2
+  docker logs "$b6_target" 2>&1 | tail -n 40 >&2
+  fail "the party that stays on a call transferred by a phone on the other node was not moved onto 204"
+}
+# 202's own verdict carries the 202, the first NOTIFY and its release; 204's is that it was rung and answered.
+phone_passed "$b6_transferor" "202, rung through the first node, transferred the call it answered to 204"
+phone_passed "$b6_target" "204 answers the call 202 transferred"
+[ "$(first_pbx_log | grep -c 'a phone asked to transfer this call and the transfer was placed' || true)" \
+  -eq "$((b6_placed_before + 1))" ] || fail "the first node did not record placing the transfer 202 asked for"
+[ "$(first_pbx_log | grep -c 'a phone asked to transfer this call and it was declined' || true)" \
+  -eq "$b6_declined_before" ] || fail "the transfer 202 asked for was logged as declined by the first node"
+[ "$(second_pbx_log | grep -c 'asking the node that owns the call' || true)" \
+  -eq "$((b6_asked_before + 1))" ] || fail "the second node did not ask the first about the transfer 202 asked for"
+[ "$(second_pbx_log | grep -c 'so the transfer is refused' || true)" -eq "$b6_refused_before" ] ||
+  fail "the second node refused the transfer itself instead of asking the node that owns the call"
+# The record on the first node names the transfer's leg at 204, answered and with a Call-ID of its own.
+b6_record=""
+for _ in $(seq 45); do
+  b6_record="$(api_call GET "/calls?call_id=$(uri_encoded "$b6_call_id")" | jq -c '.[0] // empty')"
+  [ -n "$b6_record" ] && jq -e '[.legs[] | select(.kind == "transfer")
+    | [.extension_number, .outcome, (.sip_call_id | length > 0)]] == [["204", "answered", true]]' \
+    <<<"$b6_record" >/dev/null && break
+  b6_record=""
+  sleep 1
+done
+[ -n "$b6_record" ] || fail "the record of the call 202 transferred does not hold its answered transfer leg to 204"
+
+step "a phone on the other node transfers a call the first node owns, and the first node carries it out: passed"
 
 # ── B5: a voice bot's warm consult of an extension on the other node ─────────────────────────────────────
 

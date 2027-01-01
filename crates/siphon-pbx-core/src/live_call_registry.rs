@@ -31,6 +31,7 @@ use siphon_pbx_flow::ids::LanguageTag;
 
 use crate::TenantId;
 use crate::instances::NodeId;
+use crate::transfer_relay::{RelayError, TransferAnswer, TransferAsk};
 
 /// How many requests (to end a call, to switch its translation) may wait for a call's actor. A second request for a call already being ended is
 /// answered at once, so a handful is more than any real use.
@@ -43,6 +44,15 @@ pub const END_ANSWER_DEADLINE: Duration = Duration::from_secs(10);
 /// How long [`LiveCallRegistry::translate`] waits for the actor: a lookup, a session written, and one
 /// control-plane verb that the media engine has to accept, with room for a slow siphon-sip.
 pub const TRANSLATION_ANSWER_DEADLINE: Duration = Duration::from_secs(15);
+
+/// How long [`LiveCallRegistry::transfer_from_leg`] waits for a transfer another node asked about to come to
+/// an end: the judgement, the target's ring (the control plane's replacement is given 45 seconds) and a reply.
+pub const TRANSFER_ANSWER_DEADLINE: Duration = Duration::from_secs(55);
+
+/// How many legs of one call the registry remembers by their Call-ID, for the transfers other nodes ask
+/// about. A queue call that rings agents for hours places many; the newest are the ones that can still be
+/// on the phone.
+const LEGS_REMEMBERED: usize = 256;
 
 /// What an administrator may ask about a call that is up.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +124,20 @@ pub enum LiveRequest {
     End(EndRequest),
     /// Switch the call's translation on or off.
     Translation(TranslationRequest),
+    /// Judge and carry out a transfer a phone on another node asked for, on a leg this call sent there.
+    Transfer(TransferRequest),
+}
+
+/// A transfer the node a leg of this call was sent to asks about, as the call's actor receives it.
+#[derive(Debug)]
+pub struct TransferRequest {
+    /// What the other node asked.
+    pub ask: TransferAsk,
+    /// The node that asked, for the log.
+    pub from: NodeId,
+    /// Where the actor says how it came out: at once for a refusal, once the target has answered or failed
+    /// for a transfer it placed. Dropped unanswered when the call ends first.
+    pub reply: oneshot::Sender<TransferAnswer>,
 }
 
 /// An administrator's request that a call be ended, as the call's actor receives it.
@@ -252,6 +276,9 @@ struct Entry {
     tenant: TenantId,
     snapshot: watch::Receiver<LiveCall>,
     requests: mpsc::Sender<LiveRequest>,
+    /// The Call-IDs of the legs this call sent out, newest last, which is how a request about a leg finds
+    /// the call that owns it.
+    legs: Vec<String>,
 }
 
 /// The calls on this node. Cheap to share: one per process, handed to every call's actor and to the API.
@@ -314,6 +341,7 @@ impl LiveCallRegistry {
                 tenant: first.tenant,
                 snapshot,
                 requests: sender.clone(),
+                legs: Vec::new(),
             },
         );
         (
@@ -417,6 +445,45 @@ impl LiveCallRegistry {
         .unwrap_or(Err(TranslationError::TimedOut))
     }
 
+    /// Ask the actor of the call that sent the leg `ask.leg` to judge and carry out the transfer `ask` names,
+    /// `from` being the node that asked, and wait until it has come to an end.
+    ///
+    /// **The leg is the only claim that is believed.** The call is the one that holds a leg with that Call-ID,
+    /// and it reads for itself which extension it rang there; a Call-ID no call here sent is
+    /// [`RelayError::NoSuchCall`], as one that is over is.
+    pub async fn transfer_from_leg(
+        &self,
+        ask: TransferAsk,
+        from: &NodeId,
+    ) -> Result<TransferAnswer, RelayError> {
+        let sender = self
+            .lock()
+            .values()
+            .find(|entry| entry.legs.contains(&ask.leg))
+            .map(|entry| entry.requests.clone())
+            .ok_or(RelayError::NoSuchCall)?;
+        let (reply, answer) = oneshot::channel();
+        let request = LiveRequest::Transfer(TransferRequest {
+            ask,
+            from: from.clone(),
+            reply,
+        });
+        tokio::time::timeout(TRANSFER_ANSWER_DEADLINE, async {
+            // A closed mailbox or a dropped reply is the call having ended while this waited.
+            sender
+                .send(request)
+                .await
+                .map_err(|_| RelayError::NoSuchCall)?;
+            answer.await.map_err(|_| RelayError::NoSuchCall)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(RelayError::Unreachable(
+                "the call did not answer in time".to_owned(),
+            ))
+        })
+    }
+
     /// The mailbox of `tenant`'s call `id`, when this node carries it for that organisation.
     fn mailbox(&self, tenant: &TenantId, id: &str) -> Option<mpsc::Sender<LiveRequest>> {
         let index = self.lock();
@@ -440,6 +507,21 @@ pub struct LiveCallGuard {
 }
 
 impl LiveCallGuard {
+    /// Remember that the call sent a leg with this Call-ID, so a transfer asked about on that leg finds it.
+    pub fn note_leg(&self, sip_call_id: &str) {
+        let mut index = self.registry.lock();
+        if let Some(entry) = index
+            .get_mut(&self.id)
+            .filter(|entry| entry.requests.same_channel(&self.requests))
+            && !entry.legs.iter().any(|known| known == sip_call_id)
+        {
+            if entry.legs.len() >= LEGS_REMEMBERED {
+                let _ = entry.legs.remove(0);
+            }
+            entry.legs.push(sip_call_id.to_owned());
+        }
+    }
+
     /// Publish what the call is now. Nothing is sent, and nobody woken, when it is what was published last.
     pub fn publish(&self, now: LiveCall) {
         self.publisher.send_if_modified(|current| {
@@ -837,6 +919,96 @@ mod tests {
         );
         assert_eq!(registry.end(&tenant("org-a"), "one", "Alex").await, Ok(()));
         actor.await.expect("the actor ran");
+    }
+
+    fn ask_about(leg: &str) -> TransferAsk {
+        TransferAsk {
+            leg: leg.to_owned(),
+            refer_to: "sip:203@office.test".to_owned(),
+            attended: false,
+            from_tag: None,
+        }
+    }
+
+    fn the_other_node() -> NodeId {
+        NodeId::parse("pbx-b").expect("a node id")
+    }
+
+    #[tokio::test]
+    async fn a_transfer_asked_about_a_leg_reaches_the_call_that_sent_it_and_no_other() {
+        let registry = Arc::new(LiveCallRegistry::new(
+            NodeId::parse("pbx-a").expect("a node id"),
+        ));
+        let (first, mut first_requests) = registry.register(call("one", "org-a"));
+        let (second, mut second_requests) = registry.register(call("two", "org-a"));
+        first.note_leg("hop-to-b-1");
+        second.note_leg("hop-to-b-2");
+        let actor = tokio::spawn(async move {
+            match second_requests.recv().await.expect("a request") {
+                LiveRequest::Transfer(request) => {
+                    assert_eq!(request.ask.leg, "hop-to-b-2");
+                    assert_eq!(request.from.as_str(), "pbx-b");
+                    let _ = request.reply.send(TransferAnswer::Carried);
+                }
+                other => panic!("expected a transfer request, got {other:?}"),
+            }
+        });
+        // The positive control: the leg the second call sent is answered by the second call.
+        assert_eq!(
+            registry
+                .transfer_from_leg(ask_about("hop-to-b-2"), &the_other_node())
+                .await,
+            Ok(TransferAnswer::Carried)
+        );
+        actor.await.expect("the actor ran");
+        // And the first call, which sent another leg, was never asked.
+        assert!(first_requests.try_recv().is_err());
+        // A Call-ID no call sent is nobody's.
+        assert_eq!(
+            registry
+                .transfer_from_leg(ask_about("a-leg-nobody-sent"), &the_other_node())
+                .await,
+            Err(RelayError::NoSuchCall)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transfer_asked_about_a_call_that_ended_while_it_waited_is_no_such_call() {
+        let registry = Arc::new(LiveCallRegistry::new(
+            NodeId::parse("pbx-a").expect("a node id"),
+        ));
+        let (guard, mut requests) = registry.register(call("one", "org-a"));
+        guard.note_leg("hop-to-b");
+        let actor = tokio::spawn(async move {
+            // The call ends without answering: its reply is dropped.
+            let _ = requests.recv().await;
+        });
+        assert_eq!(
+            registry
+                .transfer_from_leg(ask_about("hop-to-b"), &the_other_node())
+                .await,
+            Err(RelayError::NoSuchCall)
+        );
+        actor.await.expect("the actor ran");
+    }
+
+    #[tokio::test]
+    async fn a_call_that_ended_takes_its_legs_with_it() {
+        let registry = Arc::new(LiveCallRegistry::new(
+            NodeId::parse("pbx-a").expect("a node id"),
+        ));
+        let (guard, _requests) = registry.register(call("one", "org-a"));
+        guard.note_leg("hop-to-b");
+        guard.note_leg("hop-to-b");
+        assert!(registry.lock().values().all(|entry| entry.legs.len() == 1));
+        drop(guard);
+        assert!(registry.is_empty());
+        assert_eq!(
+            registry
+                .transfer_from_leg(ask_about("hop-to-b"), &the_other_node())
+                .await,
+            Err(RelayError::NoSuchCall)
+        );
     }
 
     #[test]

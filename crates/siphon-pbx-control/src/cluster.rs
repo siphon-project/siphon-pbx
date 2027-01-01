@@ -25,15 +25,23 @@
 //!   next trunk. A hop for a trunk this node does not own now, or one the organisation it names does not
 //!   have, is answered `503` and counted with the refused hops: it is a node's, so answering tells nobody
 //!   anything, and leaving it unanswered would hold the calling node's hunt for the whole INVITE timeout.
-//! - **A transfer the remote phone asks for is refused, out loud.** Its REFER reaches this node's
-//!   controller, which holds no flow and no directory for the call, and carrying it out here would
-//!   transfer a call this node does not own. It is declined at once rather than left to siphon-sip's
-//!   three-second deadline.
+//! - **A transfer the remote phone asks for is the owning node's to judge and carry out.** Its REFER reaches
+//!   this node's controller, which holds no flow and no directory for the call, and carrying it out here would
+//!   transfer a call this node does not own. So this node accepts the REFER to report on later (`202` and the
+//!   first NOTIFY, which buys the time past siphon-sip's three-second decision deadline), asks the node that
+//!   sent the hop ([`siphon_pbx_core::transfer_relay`]) which judges it exactly as it judges a phone of its
+//!   own and replaces its leg to this phone with the target, and reports what that node answered on the
+//!   REFER's subscription. A node that does not answer in time, or has no such call, is reported with this
+//!   node's own phrase ([`TRANSFER_OWNER_SILENT`], [`TRANSFER_OWNER_GONE`]). When the transfer lands the owner
+//!   releases this phone's leg, so the subscription ends with the phone's own BYE.
+//! - **A REFER from a call-out hop is still refused, out loud** ([`TRANSFER_FROM_A_HOP`]): the far end of a
+//!   trunk is a carrier, and a carrier asking this PBX to place a call is what the outbound gate refuses.
 
 use std::time::Duration;
 
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::calls::{LegEnd, LegRecord};
+use siphon_pbx_core::instances::NodeId;
 use tokio::sync::mpsc;
 
 use crate::actor::{CallInput, CallSummary, Ending, Handover, Services};
@@ -51,9 +59,25 @@ const HOP_RING_TIMEOUT_MS: u64 = 300_000;
 const APPEND_ATTEMPTS: u32 = 15;
 const APPEND_INTERVAL: Duration = Duration::from_secs(2);
 
-/// The answer to a REFER a phone rung for another node's hop sends: the same status and phrase a transfer
-/// this release cannot carry out gets (`transfer::Refusal::Unserved`).
+/// The answer to a REFER the far end of a call-out hop sends: the same status and phrase a transfer this
+/// release cannot carry out gets (`transfer::Refusal::Unserved`).
 pub const TRANSFER_FROM_A_HOP: (u16, &str) = (603, "Transfer Not Available");
+
+/// What the phone is told when the node that owns the call could not be asked, or did not answer in time.
+pub const TRANSFER_OWNER_SILENT: (u16, &str) = (503, "Call Owner Not Answering");
+
+/// What the phone is told when the node that owns the call holds no call with the leg this node rang the phone
+/// on: the call is over, or it moved.
+pub const TRANSFER_OWNER_GONE: (u16, &str) = (481, "Call Owner Has No Such Call");
+
+/// How many seconds this node gives itself to report on a transfer it accepted: the owner's own deadline for
+/// the target to answer, and room for the answer to come back. siphon-sip allows up to 180.
+const TRANSFER_REPORT_SECS: u32 = 70;
+
+/// How long this node waits for the owner's answer before telling the phone it did not come: inside
+/// [`TRANSFER_REPORT_SECS`], so the report is always this node's to make and siphon-sip's `503` is never the one
+/// the phone reads.
+const TRANSFER_ASK_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Serve the call carrying `header`: refuse it if it is not a node's; if it is, ring the phone it names, or
 /// place the call out it names through a trunk this node owns.
@@ -167,6 +191,7 @@ pub async fn serve(
         sip_call_id,
         extension,
         tenant.as_ref(),
+        Some(&from),
         control,
         mailbox,
         services,
@@ -263,11 +288,23 @@ async fn call_out(
             return reject(control, sip_call_id, 503, Ending::ClusterHop).await;
         }
     }
-    follow(sip_call_id, None, Some(&tenant), control, mailbox, services).await
+    follow(
+        sip_call_id,
+        None,
+        Some(&tenant),
+        None,
+        control,
+        mailbox,
+        services,
+    )
+    .await
 }
 
 /// Follow the one dial a hop placed to its end, relaying its outcome as the hop's final response and
 /// keeping its legs on the calling node's record. `extension` is the phone's, for a ring.
+///
+/// `owner` is the node that sent a ring's hop, which a transfer the phone asks for is asked of; `None` for a
+/// call out, whose far end is a carrier.
 ///
 /// `claim_for` is the organisation the hop's call belongs to (named by a call out, read from the address a
 /// ring rings): each leg placed is claimed for it as it is created, so the organisation reads that exchange
@@ -276,6 +313,7 @@ async fn follow(
     sip_call_id: &str,
     extension: Option<String>,
     claim_for: Option<&TenantId>,
+    owner: Option<&NodeId>,
     control: &dyn CallControl,
     mut mailbox: mpsc::Receiver<CallInput>,
     services: &Services,
@@ -356,15 +394,34 @@ async fn follow(
                 break;
             }
             CallInput::TransferRequested(requested) => {
-                let (code, reason) = TRANSFER_FROM_A_HOP;
-                tracing::warn!(
-                    sip_call_id,
-                    refer_to = requested.refer_to,
-                    "a phone rung for another node's call asked to transfer it; the call is that node's, \
-                     whose flow and directory this node does not hold, so the transfer is refused"
-                );
-                if let Err(error) = control.reject_refer(code, reason).await {
-                    tracing::info!(sip_call_id, %error, "the transfer refusal did not go through");
+                match (owner, requested.leg) {
+                    // The phone this node rang asked: the node that owns the call judges and carries it out.
+                    (Some(owner), crate::transfer::ReferrerLeg::Dialled) => {
+                        if let Relayed::CallEnded = relay_a_transfer(
+                            sip_call_id,
+                            owner,
+                            requested,
+                            control,
+                            &mut mailbox,
+                            services,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    _ => {
+                        let (code, reason) = TRANSFER_FROM_A_HOP;
+                        tracing::warn!(
+                            sip_call_id,
+                            refer_to = requested.refer_to,
+                            "the far end of a call out for another node asked to transfer it, or the node's \
+                             own side did; neither is a phone that may, so the transfer is refused"
+                        );
+                        if let Err(error) = control.reject_refer(code, reason).await {
+                            tracing::info!(sip_call_id, %error, "the transfer refusal did not go through");
+                        }
+                    }
                 }
             }
             other => tracing::debug!(sip_call_id, ?other, "nothing for a hop to do with this"),
@@ -372,6 +429,120 @@ async fn follow(
     }
     keep_legs(services, sip_call_id, legs.take()).await;
     summary(Ending::ClusterHop, final_code)
+}
+
+/// Whether the call is still up after a transfer was relayed.
+enum Relayed {
+    /// The REFER was answered or reported on, and the call goes on.
+    Reported,
+    /// The call ended while the owner was being asked, which is how a transfer that landed looks from here:
+    /// the owner released this phone's leg. There is nothing left to report on.
+    CallEnded,
+}
+
+/// Ask the node that owns the call to judge and carry out the transfer the phone asked for, and report what
+/// it answered to the phone on the REFER's own subscription.
+///
+/// **Every REFER is answered.** The REFER is accepted to report on later first, because the owner's answer
+/// outlasts siphon-sip's decision deadline (a target has to ring); an acceptance that did not go through
+/// declines it with this node's own phrase instead. Whatever comes back, including the owner not answering or
+/// holding no such call, ends in a report. While waiting, the call's own mailbox is still read, so a call that
+/// ends is noticed at once.
+async fn relay_a_transfer(
+    sip_call_id: &str,
+    owner: &NodeId,
+    requested: crate::transfer::Requested,
+    control: &dyn CallControl,
+    mailbox: &mut mpsc::Receiver<CallInput>,
+    services: &Services,
+) -> Relayed {
+    if let Err(error) = control
+        .accept_refer_to_report_later(TRANSFER_REPORT_SECS)
+        .await
+    {
+        // Nothing is pending to answer any more, or siphon-sip would not take it: decline what can be.
+        tracing::warn!(
+            sip_call_id,
+            %owner,
+            %error,
+            "a phone rung for another node's call asked to transfer it, and its REFER could not be accepted \
+             to report on later"
+        );
+        let (code, reason) = TRANSFER_OWNER_SILENT;
+        if let Err(error) = control.reject_refer(code, reason).await {
+            tracing::info!(sip_call_id, %error, "the transfer refusal did not go through");
+        }
+        return Relayed::Reported;
+    }
+    tracing::info!(
+        sip_call_id,
+        %owner,
+        refer_to = requested.refer_to,
+        "a phone rung for another node's call asked to transfer it; asking the node that owns the call"
+    );
+    let ask = siphon_pbx_core::transfer_relay::TransferAsk {
+        leg: sip_call_id.to_owned(),
+        refer_to: requested.refer_to,
+        attended: requested.attended,
+        from_tag: requested.from_tag,
+    };
+    let relaying = services.transfer_relay.relay(owner, ask);
+    tokio::pin!(relaying);
+    let deadline = tokio::time::sleep(TRANSFER_ASK_DEADLINE);
+    tokio::pin!(deadline);
+    let answer = loop {
+        tokio::select! {
+            // The owner's answer first: a call that ended in the same moment the owner answered is told
+            // what the owner said, and finds its leg gone when it is reported.
+            biased;
+            answer = &mut relaying => break answer,
+            () = &mut deadline => break Err(siphon_pbx_core::transfer_relay::RelayError::Unreachable(
+                "no answer inside the deadline".to_owned(),
+            )),
+            input = mailbox.recv() => match input {
+                None | Some(CallInput::Ended { .. }) => {
+                    tracing::info!(
+                        sip_call_id,
+                        %owner,
+                        "the call ended while the node that owns it was being asked about a transfer"
+                    );
+                    return Relayed::CallEnded;
+                }
+                Some(other) => tracing::debug!(sip_call_id, ?other, "nothing for a hop to do with this"),
+            },
+        }
+    };
+    let (code, reason) = match answer {
+        Ok(siphon_pbx_core::transfer_relay::TransferAnswer::Carried) => (200, "OK".to_owned()),
+        Ok(siphon_pbx_core::transfer_relay::TransferAnswer::Declined { code, reason }) => (
+            if (300..=699).contains(&code) {
+                code
+            } else {
+                603
+            },
+            reason,
+        ),
+        Err(siphon_pbx_core::transfer_relay::RelayError::NoSuchCall) => {
+            let (code, reason) = TRANSFER_OWNER_GONE;
+            (code, reason.to_owned())
+        }
+        Err(siphon_pbx_core::transfer_relay::RelayError::Unreachable(reason)) => {
+            tracing::warn!(
+                sip_call_id,
+                %owner,
+                reason,
+                "the node that owns a call did not answer about a transfer; telling the phone so"
+            );
+            let (code, reason) = TRANSFER_OWNER_SILENT;
+            (code, reason.to_owned())
+        }
+    };
+    // Before the phone's leg is released, which the owner does once the target has answered: the report
+    // travels on that leg's dialog, so a leg already gone is the transfer having landed.
+    if let Err(error) = control.complete_refer(code, reason).await {
+        tracing::debug!(sip_call_id, code, %error, "the phone's leg was gone before the transfer was reported");
+    }
+    Relayed::Reported
 }
 
 /// Add this node's legs to the calling node's record: now if it is written, else from a task of its own

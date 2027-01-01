@@ -2175,6 +2175,26 @@ impl Run<'_> {
                     }));
                 None
             }
+            // This driver registers none of its legs by Call-ID, so no node's transfer is routed to it; a
+            // request that reached it all the same is answered with the refusal a transfer it cannot carry
+            // out gets, not left waiting.
+            LiveRequest::Transfer(request) => {
+                tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    from = %request.from,
+                    "a transfer another node asked about reached a call placed through the API, which \
+                     carries none out; refusing it"
+                );
+                let (code, reason) = crate::cluster::TRANSFER_FROM_A_HOP;
+                let _ =
+                    request
+                        .reply
+                        .send(siphon_pbx_core::transfer_relay::TransferAnswer::Declined {
+                            code,
+                            reason: reason.to_owned(),
+                        });
+                None
+            }
         }
     }
 

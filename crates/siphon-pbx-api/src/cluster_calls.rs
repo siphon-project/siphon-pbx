@@ -30,6 +30,9 @@ use siphon_pbx_core::instances::{self, Instance, NodeId};
 use siphon_pbx_core::live_call_registry::{
     EndError, LiveCall, TranslationError, TranslationLanguages, TranslationRefusal,
 };
+use siphon_pbx_core::transfer_relay::{
+    RelayError, RelayFuture, TransferAnswer, TransferAsk, TransferRelay,
+};
 
 use crate::AppState;
 
@@ -40,6 +43,9 @@ const END_TARGET: &str = "/cluster/calls/live/end";
 /// Where a node is asked to switch a call's translation on or off.
 const TRANSLATE_TARGET: &str = "/cluster/calls/live/translation";
 
+/// Where a node is asked to judge and carry out a transfer a phone on the asking node requested.
+const TRANSFER_TARGET: &str = "/cluster/calls/live/transfer";
+
 /// How long one node may take to answer. A list is a read of memory, and an end is one control-plane verb.
 const LIST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
 const END_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
@@ -47,6 +53,10 @@ const END_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
 );
 const TRANSLATE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
     siphon_pbx_core::live_call_registry::TRANSLATION_ANSWER_DEADLINE.as_secs() + 3,
+);
+/// A transfer is answered when it has come to an end: the target's ring is part of it.
+const TRANSFER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
+    siphon_pbx_core::live_call_registry::TRANSFER_ANSWER_DEADLINE.as_secs() + 3,
 );
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -679,6 +689,75 @@ pub async fn translate_here(
                 }),
             }),
         )),
+    }
+}
+
+/// Another node asks this one to judge and carry out a transfer that a phone it rang for one of this node's
+/// calls asked for. Answered `200` with how it came out, `410` for a leg no call here sent, `504` for a call
+/// that did not answer in time.
+pub async fn transfer_here(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<TransferAnswer>, StatusCode> {
+    let from = from_a_node(&state, &headers, "POST", TRANSFER_TARGET, &body).await?;
+    let ask: TransferAsk = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    match state.live_call_registry.transfer_from_leg(ask, &from).await {
+        Ok(answer) => Ok(Json(answer)),
+        Err(RelayError::NoSuchCall) => Err(StatusCode::GONE),
+        Err(RelayError::Unreachable(reason)) => {
+            tracing::warn!(%from, reason, "a call did not answer a transfer another node asked about");
+            Err(StatusCode::GATEWAY_TIMEOUT)
+        }
+    }
+}
+
+/// What a phone's node asks the owner of the call with: the signed request to the owner's cluster address.
+#[derive(Clone)]
+pub struct ClusterTransferRelay {
+    state: AppState,
+}
+
+impl ClusterTransferRelay {
+    pub fn new(state: AppState) -> Self {
+        Self { state }
+    }
+}
+
+impl TransferRelay for ClusterTransferRelay {
+    fn relay<'a>(
+        &'a self,
+        owner: &'a NodeId,
+        about: TransferAsk,
+    ) -> RelayFuture<'a, TransferAnswer> {
+        Box::pin(async move {
+            let unreachable = |reason: String| RelayError::Unreachable(reason);
+            let Some(peers) = peers(&self.state).await else {
+                return Err(unreachable(
+                    "this node has no cluster address, or the members could not be read".to_owned(),
+                ));
+            };
+            let body = serde_json::to_vec(&about)
+                .map_err(|error| unreachable(format!("the ask could not be written: {error}")))?;
+            let response = ask(
+                &self.state,
+                &peers,
+                owner,
+                "POST",
+                TRANSFER_TARGET,
+                body,
+                TRANSFER_DEADLINE,
+            )
+            .await
+            .map_err(unreachable)?;
+            match response.status {
+                200 => serde_json::from_slice(&response.body).map_err(|error| {
+                    unreachable(format!("the owner's answer could not be read: {error}"))
+                }),
+                410 => Err(RelayError::NoSuchCall),
+                status => Err(unreachable(format!("node {owner} answered {status}"))),
+            }
+        })
     }
 }
 

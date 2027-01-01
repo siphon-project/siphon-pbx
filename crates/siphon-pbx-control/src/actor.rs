@@ -510,6 +510,9 @@ pub struct Services {
     /// Where each call's live events go: what a program following the organisation's calls reads. Shared across
     /// every call's actor; telling one never waits. See [`crate::call_events`].
     pub call_events: Arc<dyn CallEvents>,
+    /// Asks the node that owns a call to judge and carry out a transfer a phone rung for it through the signed
+    /// hop asked for on this node. See [`siphon_pbx_core::transfer_relay`].
+    pub transfer_relay: Arc<dyn siphon_pbx_core::transfer_relay::TransferRelay>,
 }
 
 impl Services {
@@ -1612,6 +1615,7 @@ pub(crate) async fn run_flow(
         external_ref,
         left_the_organisation: false,
         transfer_leg: None,
+        relayed_transfer: None,
         transfer_legs_opened: 0,
         pair_formed_without_a_bridge_event: false,
         awaiting_the_bridge: false,
@@ -1702,6 +1706,14 @@ pub(crate) async fn run_flow(
                         continue;
                     }
                     Event::CallerHungUp
+                }
+                // A phone on another node, rung for this call through the signed hop, asked to transfer it.
+                // Judged here, where the call's directory and outbound flow are, and answered when it is over.
+                LiveRequest::Transfer(request) => {
+                    calling
+                        .answer_a_relayed_transfer(request, caller_extension.as_ref(), directory.as_ref(), services, &tenant)
+                        .await;
+                    continue;
                 }
                 // Translation switched on or off from outside, answered once the engine has said yes or no.
                 LiveRequest::Translation(request) => {
@@ -1827,6 +1839,8 @@ pub(crate) async fn run_flow(
                     // A branch of the dial is one leg of this call, kept on the call's own path. Only its
                     // answer is a flow event; the rest carry on without troubling the flow.
                     Some(CallInput::Branch(branch)) => {
+                        // So a transfer another node is asked about on this leg's Call-ID finds the call.
+                        live.note_leg(&branch.sip_call_id);
                         match calling.keep_branch(branch, services, &tenant).await {
                             Some(event) => event,
                             None => continue,
@@ -2494,6 +2508,10 @@ struct Calling<'a> {
     left_the_organisation: bool,
     /// A desk phone's blind transfer the PBX accepted and whose outcome siphon-sip has not reported yet.
     transfer_leg: Option<PendingTransferLeg>,
+    /// Where to tell the node that asked how the transfer a phone on that node asked for came out, once it
+    /// was placed ([`Self::answer_a_relayed_transfer`]). At most one at a time.
+    relayed_transfer:
+        Option<tokio::sync::oneshot::Sender<siphon_pbx_core::transfer_relay::TransferAnswer>>,
     /// How many transfer legs this call has opened, which names the next one.
     transfer_legs_opened: u32,
     /// Set by a dial's answer when no `ChannelBridged` will follow it, and taken by the call's loop, which
@@ -2692,6 +2710,23 @@ impl DirectionFacts {
 /// The `origin` siphon-sip gives a leg replacement a remote party asked for with a REFER, as against `siphon`
 /// (a script or a controller decided) and `adopt` (a controller finished an attended transfer).
 const REPLACEMENT_BY_REFER: &str = "refer";
+
+/// The `origin` siphon-sip gives a replacement this controller asked for with `replace_peer`.
+const REPLACEMENT_BY_CONTROLLER: &str = "siphon";
+
+/// What a node that asked about a transfer is told when the target did not take it: the target's own status
+/// where it is a failure, as a transfer the phone's own node placed would report it, and this PBX's phrase.
+fn failed_transfer_answer(status: u16) -> siphon_pbx_core::transfer_relay::TransferAnswer {
+    let code = if (400..=699).contains(&status) {
+        status
+    } else {
+        480
+    };
+    siphon_pbx_core::transfer_relay::TransferAnswer::Declined {
+        code,
+        reason: "Transfer Target Unavailable".to_owned(),
+    }
+}
 
 /// A desk phone's blind transfer that the PBX accepted and siphon-sip has not yet said how it came out: the leg
 /// to the target, as far as it is known.
@@ -3755,6 +3790,53 @@ impl Calling<'_> {
         services: &Services,
         tenant: &TenantId,
     ) {
+        let Some(refusal) = self
+            .judge_and_place_a_transfer(
+                &requested,
+                crate::control::TransferVia::AcceptingTheRefer,
+                caller_extension,
+                directory,
+                services,
+                tenant,
+            )
+            .await
+        else {
+            return;
+        };
+        if let Err(error) = self
+            .control
+            .reject_refer(refusal.code(), refusal.reason())
+            .await
+        {
+            // The phone is owed an answer and did not get ours. Not the call's problem — the call
+            // itself is untouched and the parties are still talking — so it is logged and the call
+            // carries on; siphon-sip's own deadline is the backstop that answers the phone instead.
+            tracing::warn!(
+                sip_call_id = self.sip_call_id,
+                %error,
+                code = refusal.code(),
+                "declining the transfer failed; siphon-sip's own decision deadline will answer the \
+                 phone instead"
+            );
+        }
+    }
+
+    /// Judge a transfer, and place it when it is entitled and understood: `None` when it was placed, the
+    /// refusal to answer the asking phone with otherwise.
+    ///
+    /// **One judge for every phone.** A phone this node rang, and a phone another node rang for this
+    /// node's call and asked this node about ([`Self::answer_a_relayed_transfer`]), are judged by this
+    /// function and differ only in `via`: the first has a REFER pending here that is accepted, the second
+    /// has none and the callee is replaced instead.
+    async fn judge_and_place_a_transfer(
+        &mut self,
+        requested: &crate::transfer::Requested,
+        via: crate::control::TransferVia,
+        caller_extension: Option<&ExtensionId>,
+        directory: &StaticDirectory,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Option<crate::transfer::Refusal> {
         // Who is asking, as this call already knows them. Which arm is built decides what authorises
         // the transfer, so it follows the leg the rail named and never the other way about.
         let dialled_extension = match requested.leg {
@@ -3789,7 +3871,7 @@ impl Calling<'_> {
             crate::transfer::ReferrerLeg::Caller => caller_extension,
             crate::transfer::ReferrerLeg::Dialled => dialled_extension.as_ref(),
         };
-        let refusal = match crate::transfer::verdict(&requested, &referrer, directory) {
+        let refusal = match crate::transfer::verdict(requested, &referrer, directory) {
             crate::transfer::Verdict::Refuse(refusal) => Some(refusal),
             // An internal transfer: ring the extension's registered address-of-record and let
             // siphon-sip hand the other party over. The address-of-record is the registrar's own key
@@ -3798,14 +3880,14 @@ impl Calling<'_> {
             // an extension is reached.
             crate::transfer::Verdict::Carry(crate::transfer::Carry::ToExtension(extension)) => {
                 let survivor = self.surviving_party(requested.leg);
-                self.transfer_to_an_extension(&extension, &survivor, asking, services, tenant)
+                self.transfer_to_an_extension(&extension, &survivor, asking, via, services, tenant)
                     .await
             }
             // A transfer out, which this PBX pays for: routed by the organisation's own outbound flow
             // and by nothing else.
             crate::transfer::Verdict::Carry(crate::transfer::Carry::Outside(number)) => {
                 let survivor = self.surviving_party(requested.leg);
-                self.transfer_out(&number, &survivor.0, asking, services, tenant)
+                self.transfer_out(&number, &survivor.0, asking, via, services, tenant)
                     .await
             }
         };
@@ -3819,9 +3901,10 @@ impl Calling<'_> {
                 refer_to = requested.refer_to,
                 referring_extension = asking.map(ExtensionId::as_str),
                 referring_leg = ?requested.leg,
+                relayed_from_another_node = via == crate::control::TransferVia::ReplacingTheCallee,
                 "a phone asked to transfer this call and the transfer was placed"
             );
-            return;
+            return None;
         };
         // One line, at info, carrying what was asked and why it was refused. A phone's user is
         // standing there having pressed a button that did nothing, so this is the line that says what
@@ -3833,24 +3916,106 @@ impl Calling<'_> {
             referring_extension = asking.map(ExtensionId::as_str),
             referring_dialog = requested.from_tag.as_deref(),
             referring_leg = ?requested.leg,
+            relayed_from_another_node = via == crate::control::TransferVia::ReplacingTheCallee,
             code = refusal.code(),
             why = refusal.why(),
             "a phone asked to transfer this call and it was declined"
         );
-        if let Err(error) = self
-            .control
-            .reject_refer(refusal.code(), refusal.reason())
-            .await
-        {
-            // The phone is owed an answer and did not get ours. Not the call's problem — the call
-            // itself is untouched and the parties are still talking — so it is logged and the call
-            // carries on; siphon-sip's own deadline is the backstop that answers the phone.
+        Some(refusal)
+    }
+
+    /// Judge and place the transfer a phone on **another node** asked for, on a leg this call sent there
+    /// through the signed hop, and answer that node once it has come to an end.
+    ///
+    /// **The leg is what authorises it.** The request names the Call-ID of the hop's leg and nothing else
+    /// that is believed: the extension that asked is the one this call rang on that leg, read from this
+    /// call's own legs, and it is judged exactly as a phone of this node's own is
+    /// ([`Self::judge_and_place_a_transfer`]). A leg this call did not ring at an extension, or one that
+    /// is not the one that answered, is refused: a ringing sibling or a carrier asking is no party to the
+    /// call.
+    ///
+    /// A refusal is answered at once. A transfer that was placed is answered when siphon-sip says the target
+    /// answered (`PeerReplaced`) or did not (`ReplaceFailed`), which [`Self::the_transfer_landed`] and
+    /// [`Self::the_transfer_failed`] hand to the reply kept here; a call that ends first drops it, and the
+    /// other node reads that as the call being gone.
+    async fn answer_a_relayed_transfer(
+        &mut self,
+        request: siphon_pbx_core::live_call_registry::TransferRequest,
+        caller_extension: Option<&ExtensionId>,
+        directory: &StaticDirectory,
+        services: &Services,
+        tenant: &TenantId,
+    ) {
+        use siphon_pbx_core::transfer_relay::TransferAnswer;
+        let siphon_pbx_core::live_call_registry::TransferRequest { ask, from, reply } = request;
+        let declined = |code: u16, reason: &str| TransferAnswer::Declined {
+            code,
+            reason: reason.to_owned(),
+        };
+        // Only the leg that answered can be the phone that is talking: a leg still ringing, or one that
+        // lost, has no call to transfer, and a request naming it is not from the party it claims.
+        let is_the_answered_leg = self.legs.answered_sip_call_id() == Some(ask.leg.as_str());
+        if !is_the_answered_leg || self.legs.extension_of(&ask.leg).is_none() {
             tracing::warn!(
                 sip_call_id = self.sip_call_id,
-                %error,
-                code = refusal.code(),
-                "declining the transfer failed; siphon-sip's own decision deadline will answer the \
-                 phone instead"
+                %from,
+                leg = ask.leg,
+                refer_to = ask.refer_to,
+                "another node asked about a transfer on a leg this call did not ring at an extension and \
+                 see answered; refusing it"
+            );
+            let refusal = crate::transfer::Refusal::NotEntitled(
+                crate::transfer::NotEntitled::NotAnExtensionThisCallRang,
+            );
+            let _ = reply.send(declined(refusal.code(), refusal.reason()));
+            return;
+        }
+        if self.relayed_transfer.is_some() {
+            // One at a time: a second ask while the first is still being carried out has nothing to add.
+            tracing::info!(
+                sip_call_id = self.sip_call_id,
+                %from,
+                "another node asked about a second transfer while the first is still being carried out"
+            );
+            let _ = reply.send(declined(491, "Request Pending"));
+            return;
+        }
+        let requested = crate::transfer::Requested {
+            refer_to: ask.refer_to,
+            attended: ask.attended,
+            from_tag: ask.from_tag,
+            leg: crate::transfer::ReferrerLeg::Dialled,
+            dialog: Some(ask.leg),
+        };
+        match self
+            .judge_and_place_a_transfer(
+                &requested,
+                crate::control::TransferVia::ReplacingTheCallee,
+                caller_extension,
+                directory,
+                services,
+                tenant,
+            )
+            .await
+        {
+            Some(refusal) => {
+                let _ = reply.send(declined(refusal.code(), refusal.reason()));
+            }
+            None => self.relayed_transfer = Some(reply),
+        }
+    }
+
+    /// Tell the node that asked about a transfer how it came out, when one did.
+    fn answer_the_node_that_asked(
+        &mut self,
+        answer: siphon_pbx_core::transfer_relay::TransferAnswer,
+    ) {
+        if let Some(reply) = self.relayed_transfer.take()
+            && reply.send(answer).is_err()
+        {
+            tracing::info!(
+                sip_call_id = self.sip_call_id,
+                "the node that asked about a transfer is no longer waiting for how it came out"
             );
         }
     }
@@ -3905,6 +4070,7 @@ impl Calling<'_> {
         extension: &ExtensionId,
         survivor: &(String, String),
         asking: Option<&ExtensionId>,
+        via: crate::control::TransferVia,
         services: &Services,
         tenant: &TenantId,
     ) -> Option<crate::transfer::Refusal> {
@@ -3930,7 +4096,7 @@ impl Calling<'_> {
             TeamsLookup::NotBound => {}
             TeamsLookup::Leg(leg) => {
                 return self
-                    .transfer_to_teams(leg, extension, survivor, asking, services)
+                    .transfer_to_teams(leg, extension, survivor, asking, via, services)
                     .await;
             }
             TeamsLookup::Unreachable(why) => {
@@ -3993,7 +4159,7 @@ impl Calling<'_> {
             })
         {
             return self
-                .transfer_to_a_node(leg, extension, survivor, presented, asking, services)
+                .transfer_to_a_node(leg, extension, survivor, presented, asking, via, services)
                 .await;
         }
         // The registrar's own key for the phone, else the built address-of-record: the same two steps
@@ -4024,7 +4190,13 @@ impl Calling<'_> {
             .any(|target| matches!(target, RingTarget::Browser(registered) if *registered == aor));
         match self
             .control
-            .accept_refer_to_aor(aor.clone(), presented, self.caller_origin, browser_only)
+            .accept_refer_to_aor(
+                aor.clone(),
+                presented,
+                self.caller_origin,
+                browser_only,
+                via,
+            )
             .await
         {
             Ok(()) => {
@@ -4066,11 +4238,12 @@ impl Calling<'_> {
         survivor: &(String, String),
         presented: Option<PresentedCaller>,
         asking: Option<&ExtensionId>,
+        via: crate::control::TransferVia,
         services: &Services,
     ) -> Option<crate::transfer::Refusal> {
         match self
             .control
-            .accept_refer_to_node(leg.clone(), presented, self.caller_origin)
+            .accept_refer_to_node(leg.clone(), presented, self.caller_origin, via)
             .await
         {
             Ok(()) => {
@@ -4111,12 +4284,13 @@ impl Calling<'_> {
         extension: &ExtensionId,
         survivor: &(String, String),
         asking: Option<&ExtensionId>,
+        via: crate::control::TransferVia,
         services: &Services,
     ) -> Option<crate::transfer::Refusal> {
         let target = leg.first_hop().uri.clone();
         match self
             .control
-            .accept_refer_to_teams(leg, self.caller_origin)
+            .accept_refer_to_teams(leg, self.caller_origin, via)
             .await
         {
             Ok(()) => {
@@ -4203,9 +4377,10 @@ impl Calling<'_> {
         services: &Services,
         tenant: &TenantId,
     ) {
-        if origin != REPLACEMENT_BY_REFER {
+        if !self.is_a_replacement_this_call_asked_for(origin) {
             return;
         }
+        self.answer_the_node_that_asked(siphon_pbx_core::transfer_relay::TransferAnswer::Carried);
         let Some(pending) = self.transfer_leg.take() else {
             tracing::debug!(
                 sip_call_id = self.sip_call_id,
@@ -4242,9 +4417,10 @@ impl Calling<'_> {
         origin: &str,
         now: jiff::Timestamp,
     ) {
-        if origin != REPLACEMENT_BY_REFER {
+        if !self.is_a_replacement_this_call_asked_for(origin) {
             return;
         }
+        self.answer_the_node_that_asked(failed_transfer_answer(status));
         let Some(pending) = self.transfer_leg.take() else {
             tracing::debug!(
                 sip_call_id = self.sip_call_id,
@@ -4279,6 +4455,14 @@ impl Calling<'_> {
         ));
     }
 
+    /// Whether a replacement siphon-sip reports is one this call asked for: the one a REFER of its own
+    /// started (`origin` `refer`), or, while a transfer another node asked about is being carried out, the
+    /// one this call itself started to carry it out (`origin` `siphon`).
+    fn is_a_replacement_this_call_asked_for(&self, origin: &str) -> bool {
+        origin == REPLACEMENT_BY_REFER
+            || (origin == REPLACEMENT_BY_CONTROLLER && self.relayed_transfer.is_some())
+    }
+
     /// Keep a blind transfer nobody reported the outcome of (the call ended first) as the leg it was: one with
     /// no outcome, as a branch the call ended on mid-ring is.
     fn close_the_transfer_leg(&mut self) {
@@ -4305,6 +4489,7 @@ impl Calling<'_> {
         number: &str,
         survivor: &str,
         asking: Option<&ExtensionId>,
+        via: crate::control::TransferVia,
         services: &Services,
         tenant: &TenantId,
     ) -> Option<crate::transfer::Refusal> {
@@ -4472,7 +4657,11 @@ impl Calling<'_> {
         // transfer creates: one of our own phones needs the source hint, a carrier does not. The
         // caller's own origin is what names it — see [`Self::caller_origin`] and the note on
         // `accept_refer_out`.
-        match self.control.accept_refer_out(leg, self.caller_origin).await {
+        match self
+            .control
+            .accept_refer_out(leg, self.caller_origin, via)
+            .await
+        {
             Ok(()) => {
                 // The call now goes out through a trunk, which is what tells it from a call that stayed inside.
                 self.left_the_organisation = true;
@@ -11765,6 +11954,7 @@ pub(crate) mod tests {
             pools: Arc::new(crate::fake_pools::FakePools::default()),
             trunk_slots: Arc::new(crate::trunk_slots::fake::FakeTrunkSlots::default()),
             call_events: Arc::new(crate::call_events::RecordedEvents::default()),
+            transfer_relay: Arc::new(siphon_pbx_core::transfer_relay::TransferRelaySlot::default()),
         }
     }
     use crate::control::OutboundLeg;
@@ -12272,6 +12462,10 @@ pub(crate) mod tests {
         /// any of them would be the second dial plan this feature exists not to be.
         AcceptReferOut(OutboundLeg, CallerOrigin),
         AcceptReferToTeams(TeamsLeg, CallerOrigin),
+        /// Recorded before an `AcceptReferTo*` placed by replacing the callee rather than by accepting a REFER.
+        ReplacedTheCallee,
+        AcceptReferToReportLater(u32),
+        CompleteRefer(u16, String),
         /// A copy of the call's audio started under this `stream_id`, to this address. The address is carried
         /// because the session token is in it, and the same token either side of a bridge is what makes the
         /// two stretches one transcript rather than two.
@@ -12451,6 +12645,16 @@ pub(crate) mod tests {
         console_translation: Vec<ConsoleStep>,
         /// The steps start while the phones are still ringing, before anyone has answered.
         console_translation_while_ringing: bool,
+        /// Transfers a phone on another node asks about, once the call is connected: each is put to the
+        /// call's registry as another node's request would be, and `then` is what siphon-sip reports
+        /// afterwards. The call is held open until they have been answered.
+        relayed_transfers: Vec<RelayedTransferStep>,
+        /// The caller hangs up this long after the call starts, instead of as soon as the parties are
+        /// connected: a call that is held up for as long as the test needs.
+        caller_hangs_up_after: Option<Duration>,
+        /// What a hop's node asks the owner of the call with. Unset, a slot nobody filled: the owner cannot be
+        /// reached.
+        transfer_relay: Option<Arc<dyn siphon_pbx_core::transfer_relay::TransferRelay>>,
         /// The rail refuses to carry the decline of a transfer. Its own field because the call must
         /// survive it: the phone goes unanswered by us and siphon-sip's own deadline answers it, which
         /// is not the call's problem and must not be made into one.
@@ -12832,7 +13036,9 @@ pub(crate) mod tests {
                 branches: plan.branches.clone(),
                 while_the_phones_ring: plan.while_the_phones_ring.clone(),
                 while_connected: plan.while_connected.clone(),
-                hold_open: !plan.console_translation.is_empty(),
+                hold_open: !plan.console_translation.is_empty()
+                    || !plan.relayed_transfers.is_empty()
+                    || plan.caller_hangs_up_after.is_some(),
                 reject_refer: plan.reject_refer.clone().map_or(Ok(()), Err),
                 accept_refer: plan.accept_refer.clone().map_or(Ok(()), Err),
                 answer_with_bot: plan.answer_with_bot.clone().map_or(Ok(()), Err),
@@ -12875,6 +13081,14 @@ pub(crate) mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(verb);
+        }
+
+        /// Only a transfer placed without a REFER of its own is marked, so a test of a phone's own transfer
+        /// reads the same verbs as before.
+        fn record_the_way_it_was_placed(&self, via: crate::control::TransferVia) {
+            if via == crate::control::TransferVia::ReplacingTheCallee {
+                self.record(Verb::ReplacedTheCallee);
+            }
         }
 
         fn verbs(&self) -> Vec<Verb> {
@@ -13192,7 +13406,9 @@ pub(crate) mod tests {
             presented: Option<PresentedCaller>,
             survivor: CallerOrigin,
             browser_only: bool,
+            via: crate::control::TransferVia,
         ) -> VerbFuture<'_> {
+            self.record_the_way_it_was_placed(via);
             self.record(Verb::AcceptReferToAor(
                 aor,
                 presented,
@@ -13208,20 +13424,46 @@ pub(crate) mod tests {
             leg: NodeLeg,
             presented: Option<PresentedCaller>,
             survivor: CallerOrigin,
+            via: crate::control::TransferVia,
         ) -> VerbFuture<'_> {
+            self.record_the_way_it_was_placed(via);
             self.record(Verb::AcceptReferToNode(leg, presented, survivor));
             let result = self.accept_refer.clone();
             Box::pin(async move { result })
         }
 
-        fn accept_refer_out(&self, leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
+        fn accept_refer_out(
+            &self,
+            leg: OutboundLeg,
+            survivor: CallerOrigin,
+            via: crate::control::TransferVia,
+        ) -> VerbFuture<'_> {
+            self.record_the_way_it_was_placed(via);
             self.record(Verb::AcceptReferOut(leg, survivor));
             let result = self.accept_refer.clone();
             Box::pin(async move { result })
         }
 
-        fn accept_refer_to_teams(&self, leg: TeamsLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
+        fn accept_refer_to_teams(
+            &self,
+            leg: TeamsLeg,
+            survivor: CallerOrigin,
+            via: crate::control::TransferVia,
+        ) -> VerbFuture<'_> {
+            self.record_the_way_it_was_placed(via);
             self.record(Verb::AcceptReferToTeams(leg, survivor));
+            let result = self.accept_refer.clone();
+            Box::pin(async move { result })
+        }
+
+        fn accept_refer_to_report_later(&self, timeout_secs: u32) -> VerbFuture<'_> {
+            self.record(Verb::AcceptReferToReportLater(timeout_secs));
+            let result = self.accept_refer.clone();
+            Box::pin(async move { result })
+        }
+
+        fn complete_refer(&self, code: u16, reason: String) -> VerbFuture<'_> {
+            self.record(Verb::CompleteRefer(code, reason));
             let result = self.accept_refer.clone();
             Box::pin(async move { result })
         }
@@ -20310,6 +20552,7 @@ pub(crate) mod tests {
             _presented: Option<PresentedCaller>,
             _survivor: CallerOrigin,
             _browser_only: bool,
+            _via: crate::control::TransferVia,
         ) -> VerbFuture<'_> {
             self.did("accept_refer")
         }
@@ -20318,14 +20561,31 @@ pub(crate) mod tests {
             _leg: NodeLeg,
             _presented: Option<PresentedCaller>,
             _survivor: CallerOrigin,
+            _via: crate::control::TransferVia,
         ) -> VerbFuture<'_> {
             self.did("accept_refer")
         }
-        fn accept_refer_out(&self, _leg: OutboundLeg, _survivor: CallerOrigin) -> VerbFuture<'_> {
+        fn accept_refer_out(
+            &self,
+            _leg: OutboundLeg,
+            _survivor: CallerOrigin,
+            _via: crate::control::TransferVia,
+        ) -> VerbFuture<'_> {
             self.did("accept_refer")
         }
-        fn accept_refer_to_teams(&self, _leg: TeamsLeg, _survivor: CallerOrigin) -> VerbFuture<'_> {
+        fn accept_refer_to_teams(
+            &self,
+            _leg: TeamsLeg,
+            _survivor: CallerOrigin,
+            _via: crate::control::TransferVia,
+        ) -> VerbFuture<'_> {
             self.did("accept_refer")
+        }
+        fn accept_refer_to_report_later(&self, _timeout_secs: u32) -> VerbFuture<'_> {
+            self.did("accept_refer_to_report_later")
+        }
+        fn complete_refer(&self, _code: u16, _reason: String) -> VerbFuture<'_> {
+            self.did("complete_refer")
         }
         fn detach_bot(&self) -> VerbFuture<'_> {
             self.verbs
@@ -20506,6 +20766,13 @@ pub(crate) mod tests {
 
     struct Finished {
         summary: CallSummary,
+        /// What each transfer another node asked about was answered, in the order they were asked.
+        relayed_answers: Vec<
+            Result<
+                siphon_pbx_core::transfer_relay::TransferAnswer,
+                siphon_pbx_core::transfer_relay::RelayError,
+            >,
+        >,
         /// The live events the call told, in the order it told them.
         call_events: Vec<siphon_pbx_core::call_events::PendingEvent>,
         /// The endpoints a call looked up, by id.
@@ -20703,6 +20970,106 @@ pub(crate) mod tests {
         })
     }
 
+    /// The caller hanging up after `caller_hangs_up_after`, when the plan says so.
+    fn hang_up_later(
+        plan: &Plan,
+        sender: &mpsc::Sender<CallInput>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        plan.caller_hangs_up_after.map(|after| {
+            let inputs = sender.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                let _ = inputs.send(a_bye(None)).await;
+            })
+        })
+    }
+
+    /// What the plan's hop asks the owner of the call with: its own, or a slot nobody filled.
+    fn relay_of(plan: &Plan) -> Arc<dyn siphon_pbx_core::transfer_relay::TransferRelay> {
+        plan.transfer_relay.clone().unwrap_or_else(|| {
+            Arc::new(siphon_pbx_core::transfer_relay::TransferRelaySlot::default())
+        })
+    }
+
+    /// One transfer another node asks about, and what siphon-sip reports once it has been placed.
+    #[derive(Clone)]
+    struct RelayedTransferStep {
+        ask: siphon_pbx_core::transfer_relay::TransferAsk,
+        then: Vec<CallInput>,
+    }
+
+    /// The Call-ID of the hop leg [`branch_created`] names `leg` by, as the other node would send it.
+    fn the_hop_leg(leg: &str) -> String {
+        format!("b2b-{leg}@example.invalid")
+    }
+
+    fn asking_about(leg: &str, refer_to: &str) -> siphon_pbx_core::transfer_relay::TransferAsk {
+        siphon_pbx_core::transfer_relay::TransferAsk {
+            leg: the_hop_leg(leg),
+            refer_to: refer_to.to_owned(),
+            attended: false,
+            from_tag: Some("phone-tag".to_owned()),
+        }
+    }
+
+    /// Put each of the plan's relayed transfers to the call's registry once the call is connected, and end the
+    /// call when they have all been answered. The answer waits for the call's own report, so the report is
+    /// sent while it is being waited for.
+    fn spawn_relayed_transfers(
+        plan: &Plan,
+        live_calls: &Arc<LiveCallRegistry>,
+        sender: &mpsc::Sender<CallInput>,
+    ) -> Option<
+        tokio::task::JoinHandle<
+            Vec<
+                Result<
+                    siphon_pbx_core::transfer_relay::TransferAnswer,
+                    siphon_pbx_core::transfer_relay::RelayError,
+                >,
+            >,
+        >,
+    > {
+        (!plan.relayed_transfers.is_empty()).then(|| {
+            let registry = Arc::clone(live_calls);
+            let inputs = sender.clone();
+            let steps = plan.relayed_transfers.clone();
+            tokio::spawn(async move {
+                let tenant = TenantId::new(TENANT);
+                while !registry
+                    .list(&tenant)
+                    .iter()
+                    .any(|call| call.connected_to.is_some())
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let from = siphon_pbx_core::instances::NodeId::parse("node-b").expect("node");
+                let mut answers = Vec::new();
+                for step in steps {
+                    let asking = {
+                        let registry = Arc::clone(&registry);
+                        let from = from.clone();
+                        tokio::spawn(
+                            async move { registry.transfer_from_leg(step.ask, &from).await },
+                        )
+                    };
+                    // The call decides before anything it is told about the target arrives.
+                    for _ in 0..16 {
+                        tokio::task::yield_now().await;
+                    }
+                    for input in step.then {
+                        let _ = inputs.send(input).await;
+                        for _ in 0..8 {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    answers.push(asking.await.unwrap_or_else(|error| panic!("{error}")));
+                }
+                let _ = inputs.send(a_bye(None)).await;
+                answers
+            })
+        })
+    }
+
     /// What a console task saw, once the call is over; `None` for a plan that had no such task.
     async fn joined<T>(task: Option<tokio::task::JoinHandle<T>>) -> Option<T> {
         match task {
@@ -20821,6 +21188,59 @@ pub(crate) mod tests {
         }
     }
 
+    /// The ringing calls of the organisation, each a task standing in for an actor of its own.
+    async fn stand_in_for_ringing_calls(
+        plan: &Plan,
+        ringing: &Arc<crate::ringing::RingingCalls>,
+        sender: &mpsc::Sender<CallInput>,
+        pickups_asked: &Arc<Mutex<Vec<(ExtensionId, String)>>>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut standing_in = Vec::new();
+        for extension in &plan.ringing_elsewhere {
+            let (inputs, mut their_mailbox) = mpsc::channel(4);
+            ringing
+                .ringing(
+                    &TenantId::new(TENANT),
+                    vec![ExtensionId::from(*extension)],
+                    inputs,
+                )
+                .await;
+            let asked = Arc::clone(pickups_asked);
+            let refuse = plan.pickups_refuse;
+            // The picking call's own mailbox, so a pickup that lands can be ended the way the wire ends
+            // one. A picked-up call is bridged, and a bridged pair behaves like one call: the party that
+            // was picked up hanging up takes this leg with it (`on_peer_hangup: "hangup"`). That is the
+            // only thing that ends such a call on this side — the flow has parked at `Connected` — so
+            // without it the test would wait for ever on a call that is working.
+            let ends = sender.clone();
+            standing_in.push(tokio::spawn(async move {
+                while let Some(input) = their_mailbox.recv().await {
+                    if let CallInput::PickUpByAnotherPhone {
+                        by,
+                        channel,
+                        answer,
+                    } = input
+                    {
+                        asked
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push((by, channel));
+                        let outcome = match refuse {
+                            Some(reason) => Err(reason.to_owned()),
+                            None => Ok(()),
+                        };
+                        let taken = outcome.is_ok();
+                        answer.send(outcome).await;
+                        if taken {
+                            let _ = ends.send(a_bye(None)).await;
+                        }
+                    }
+                }
+            }));
+        }
+        standing_in
+    }
+
     async fn run_call_with(
         mut resolver: FakeResolver,
         handover: Handover,
@@ -20882,49 +21302,8 @@ pub(crate) mod tests {
         // exactly the seam the live path uses, so a test driving it exercises the mailbox round trip
         // rather than reaching past it.
         let pickups_asked = Arc::new(Mutex::new(Vec::new()));
-        let mut standing_in = Vec::new();
-        for extension in &plan.ringing_elsewhere {
-            let (inputs, mut their_mailbox) = mpsc::channel(4);
-            ringing
-                .ringing(
-                    &TenantId::new(TENANT),
-                    vec![ExtensionId::from(*extension)],
-                    inputs,
-                )
-                .await;
-            let asked = Arc::clone(&pickups_asked);
-            let refuse = plan.pickups_refuse;
-            // The picking call's own mailbox, so a pickup that lands can be ended the way the wire ends
-            // one. A picked-up call is bridged, and a bridged pair behaves like one call: the party that
-            // was picked up hanging up takes this leg with it (`on_peer_hangup: "hangup"`). That is the
-            // only thing that ends such a call on this side — the flow has parked at `Connected` — so
-            // without it the test would wait for ever on a call that is working.
-            let ends = sender.clone();
-            standing_in.push(tokio::spawn(async move {
-                while let Some(input) = their_mailbox.recv().await {
-                    if let CallInput::PickUpByAnotherPhone {
-                        by,
-                        channel,
-                        answer,
-                    } = input
-                    {
-                        asked
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push((by, channel));
-                        let outcome = match refuse {
-                            Some(reason) => Err(reason.to_owned()),
-                            None => Ok(()),
-                        };
-                        let taken = outcome.is_ok();
-                        answer.send(outcome).await;
-                        if taken {
-                            let _ = ends.send(a_bye(None)).await;
-                        }
-                    }
-                }
-            }));
-        }
+        let standing_in =
+            stand_in_for_ringing_calls(&plan, &ringing, &sender, &pickups_asked).await;
         let placements = Arc::new(Mutex::new(Vec::new()));
         let leg_verbs = Arc::new(Mutex::new(Vec::new()));
         let consult_briefs = Arc::new(Mutex::new(Vec::new()));
@@ -20982,6 +21361,7 @@ pub(crate) mod tests {
             pools: Arc::clone(&pools) as Arc<dyn siphon_pbx_core::bot_pools::BotPools>,
             trunk_slots: Arc::clone(&trunk_slots) as Arc<dyn crate::trunk_slots::TrunkSlots>,
             call_events: Arc::clone(&call_events) as Arc<dyn CallEvents>,
+            transfer_relay: relay_of(&plan),
         };
         let console = plan.console_end_by.map(|by| {
             let registry = Arc::clone(&live_calls);
@@ -21017,6 +21397,8 @@ pub(crate) mod tests {
             })
         });
         let switching = spawn_console_translation(&plan, &live_calls, &sender, &handover);
+        let relaying = spawn_relayed_transfers(&plan, &live_calls, &sender);
+        let hanging_up = hang_up_later(&plan, &sender);
         let summary = match (plan.placed_label, placed_flow) {
             (Some(label), Some((flow, directory))) => {
                 run_as_placed(
@@ -21027,6 +21409,7 @@ pub(crate) mod tests {
             _ => run(handover, &control, mailbox, sender.clone(), &services).await,
         };
         let switched = joined(switching).await.unwrap_or_default();
+        let relayed_answers = joined(relaying).await.unwrap_or_default();
         let console_end = joined(console).await;
         drop(sender);
         // The notice that a call is not coming is sent from a task of its own, so it has had its turn by the
@@ -21036,6 +21419,9 @@ pub(crate) mod tests {
         }
         // The calls standing in for other actors go when the test does.
         for task in standing_in {
+            task.abort();
+        }
+        if let Some(task) = hanging_up {
             task.abort();
         }
         // Before the record is built, whose fields hold locks: the writes the actor spawned run first.
@@ -21148,6 +21534,7 @@ pub(crate) mod tests {
                 .clone(),
             console_end,
             switched,
+            relayed_answers,
             live_calls_left: live_calls.len(),
             trunk_slots_taken: trunk_slots.taken(),
             trunk_slots_left: trunk_slots.held_total(),
@@ -25900,6 +26287,290 @@ pub(crate) mod tests {
         assert_eq!(
             declines(&unrouted),
             vec![(480, "Transfer Target Unavailable")]
+        );
+    }
+
+    // ── a transfer a phone on another node asked for ─────────────────────────────────────────────
+
+    /// The legs of a call whose hop to another node's phone was rung and answered, named by
+    /// [`the_hop_leg`].
+    fn an_answered_hop_leg() -> Vec<CallInput> {
+        vec![
+            branch_created("leg-1", "sip:201@office.test"),
+            branch_ended("leg-1", "sip:201@office.test", LegOutcome::Answered, 200),
+        ]
+    }
+
+    fn the_target_took_the_call() -> CallInput {
+        CallInput::PeerReplaced {
+            target_sip_call_id: "target@example.invalid".to_owned(),
+            origin: "siphon".to_owned(),
+        }
+    }
+
+    fn the_relayed_target_refused(status: u16) -> CallInput {
+        CallInput::ReplaceFailed {
+            status,
+            call_kept: true,
+            origin: "siphon".to_owned(),
+        }
+    }
+
+    /// A call that rang 201's phone on another node, which answered, and about which that node asks `ask`.
+    async fn asked_about_by_another_node(
+        resolver: FakeResolver,
+        ask: siphon_pbx_core::transfer_relay::TransferAsk,
+        then: Vec<CallInput>,
+        branches: Vec<CallInput>,
+    ) -> Finished {
+        run_call_with(
+            resolver,
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches,
+                relayed_transfers: vec![RelayedTransferStep { ask, then }],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await
+    }
+
+    fn replaced_the_callee(finished: &Finished) -> bool {
+        finished.verbs.contains(&Verb::ReplacedTheCallee)
+    }
+
+    /// **Node A judges a transfer relayed from node B exactly as it judges a phone of its own, and carries it
+    /// out by replacing the leg it sent there.** The ask names only the hop's Call-ID; the extension that asked
+    /// is the one this call rang on that leg. The positive control is a phone of this node's own asking the same:
+    /// the same address is rung and nothing marks it as replaced, because its REFER is accepted instead.
+    #[tokio::test]
+    async fn a_transfer_relayed_from_another_node_is_carried_out_to_an_extension_as_a_phones_own_is()
+     {
+        use siphon_pbx_core::transfer_relay::TransferAnswer;
+        let resolver = || FakeResolver::new(Lookup::Live(ring_flow())).placed_by("203");
+        let relayed = asked_about_by_another_node(
+            resolver(),
+            asking_about("leg-1", "sip:202@office.test"),
+            vec![the_target_took_the_call()],
+            an_answered_hop_leg(),
+        )
+        .await;
+        assert_eq!(relayed.relayed_answers, vec![Ok(TransferAnswer::Carried)]);
+        assert!(replaced_the_callee(&relayed), "{:?}", relayed.verbs);
+        let placed = transfers_to_a_phone(&relayed);
+        let [(aor, presented)] = placed.as_slice() else {
+            panic!("expected one transfer, got {:?}", relayed.verbs);
+        };
+        assert_eq!(aor, "sip:202@office.test");
+        // Shown the party that stays, the caller, and not the phone that asked.
+        assert!(
+            presented
+                .as_ref()
+                .is_some_and(|caller| caller.uri.contains("15550142")),
+            "{presented:?}"
+        );
+        assert!(
+            declines(&relayed).is_empty(),
+            "no REFER is pending here to decline: {:?}",
+            declines(&relayed)
+        );
+        assert_eq!(relayed.live_calls_left, 0);
+        // The record keeps the transfer's leg as answered, under the Call-ID siphon-sip named.
+        let legs: Vec<_> = relayed
+            .records
+            .iter()
+            .flat_map(|record| record.legs.iter())
+            .filter(|leg| leg.kind == LegKind::Transfer)
+            .collect();
+        assert_eq!(legs.len(), 1, "{:?}", relayed.records);
+        assert_eq!(legs[0].sip_call_id, "target@example.invalid");
+
+        let own = transferred_by(
+            resolver(),
+            pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+            Plan::default(),
+        )
+        .await;
+        assert!(!replaced_the_callee(&own));
+        assert_eq!(transfers_to_a_phone(&own).len(), 1);
+    }
+
+    /// A transfer relayed from another node to a number outside the organisation leaves by the trunk the
+    /// organisation's outbound flow chose, as a phone's own does, and is refused with no outbound flow to route it.
+    #[tokio::test]
+    async fn a_transfer_relayed_from_another_node_to_a_number_leaves_through_the_outbound_flow() {
+        use siphon_pbx_core::transfer_relay::TransferAnswer;
+        let routed = asked_about_by_another_node(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .placed_by("203")
+                .placing_calls_out_through(dial_out_flow(CallerId::Trunk)),
+            asking_about("leg-1", "sip:+15550199@office.test"),
+            vec![the_target_took_the_call()],
+            an_answered_hop_leg(),
+        )
+        .await;
+        assert_eq!(routed.relayed_answers, vec![Ok(TransferAnswer::Carried)]);
+        assert!(replaced_the_callee(&routed), "{:?}", routed.verbs);
+        let placed = transfers_out(&routed);
+        let [(leg, _)] = placed.as_slice() else {
+            panic!("expected one transfer out, got {:?}", routed.verbs);
+        };
+        assert_eq!(leg.uri, "sip:+15550199@carrier.test:5060");
+        assert_eq!(leg.next_hop, "sip:carrier.test:5060;transport=udp");
+
+        let unrouted = asked_about_by_another_node(
+            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("203"),
+            asking_about("leg-1", "sip:+15550199@office.test"),
+            Vec::new(),
+            an_answered_hop_leg(),
+        )
+        .await;
+        assert!(transfers_out(&unrouted).is_empty(), "{:?}", unrouted.verbs);
+        assert_eq!(
+            unrouted.relayed_answers,
+            vec![Ok(TransferAnswer::Declined {
+                code: 480,
+                reason: "Transfer Target Unavailable".to_owned()
+            })]
+        );
+    }
+
+    /// What node A refuses stays refused when it is relayed: an attended transfer, a Teams user's, and a leg
+    /// that is not the extension's that answered. Each beside the blind one from the answering phone, which is
+    /// carried out, so none of them is refused only because everything is.
+    #[tokio::test]
+    async fn a_transfer_relayed_from_another_node_is_refused_where_a_phones_own_would_be() {
+        use siphon_pbx_core::transfer_relay::TransferAnswer;
+        let resolver = || FakeResolver::new(Lookup::Live(ring_flow())).placed_by("203");
+        let declined = |code: u16, reason: &str| {
+            vec![Ok(TransferAnswer::Declined {
+                code,
+                reason: reason.to_owned(),
+            })]
+        };
+        let carried = asked_about_by_another_node(
+            resolver(),
+            asking_about("leg-1", "sip:202@office.test"),
+            vec![the_target_took_the_call()],
+            an_answered_hop_leg(),
+        )
+        .await;
+        assert_eq!(carried.relayed_answers, vec![Ok(TransferAnswer::Carried)]);
+
+        let attended = asked_about_by_another_node(
+            resolver(),
+            siphon_pbx_core::transfer_relay::TransferAsk {
+                attended: true,
+                ..asking_about("leg-1", "sip:202@office.test")
+            },
+            Vec::new(),
+            an_answered_hop_leg(),
+        )
+        .await;
+        assert_eq!(
+            attended.relayed_answers,
+            declined(603, "Transfer Not Available")
+        );
+        assert!(!replaced_the_callee(&attended), "{:?}", attended.verbs);
+
+        // A leg this call rang that did not answer is no party to the call.
+        let ringing_only = asked_about_by_another_node(
+            resolver(),
+            asking_about("leg-1", "sip:202@office.test"),
+            Vec::new(),
+            vec![branch_created("leg-1", "sip:201@office.test")],
+        )
+        .await;
+        assert_eq!(
+            ringing_only.relayed_answers,
+            declined(403, "Transfer Forbidden")
+        );
+        // And a Call-ID this call never sent is not one of its legs at all.
+        let stranger = asked_about_by_another_node(
+            resolver(),
+            asking_about("leg-9", "sip:202@office.test"),
+            Vec::new(),
+            an_answered_hop_leg(),
+        )
+        .await;
+        assert_eq!(
+            stranger.relayed_answers,
+            vec![Err(siphon_pbx_core::transfer_relay::RelayError::NoSuchCall)]
+        );
+        for refused in [&ringing_only, &stranger] {
+            assert!(!replaced_the_callee(refused), "{:?}", refused.verbs);
+            assert!(transfers_to_a_phone(refused).is_empty());
+        }
+
+        // A Teams user's leg: the extension this call rang there is bound to Teams.
+        let teams_leg = CallInput::Branch(crate::legs::Branch {
+            leg_id: "leg-1".to_owned(),
+            sip_call_id: the_hop_leg("leg-1"),
+            target: format!("sip:{TEAMS_USER_201}@{TEAMS_PROXY};user=phone"),
+            aor: None,
+            ended: Some(crate::legs::BranchEnd {
+                outcome: LegOutcome::Answered,
+                code: Some(200),
+                reason: None,
+            }),
+        });
+        let teams = asked_about_by_another_node(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .placed_by("203")
+                .with_teams_lines(&[("201", TEAMS_USER_201)]),
+            asking_about("leg-1", "sip:202@office.test"),
+            Vec::new(),
+            vec![
+                CallInput::Branch(crate::legs::Branch {
+                    leg_id: "leg-1".to_owned(),
+                    sip_call_id: the_hop_leg("leg-1"),
+                    target: format!("sip:{TEAMS_USER_201}@{TEAMS_PROXY};user=phone"),
+                    aor: None,
+                    ended: None,
+                }),
+                teams_leg,
+            ],
+        )
+        .await;
+        assert_eq!(
+            teams.relayed_answers,
+            declined(603, "Transfer Not Available")
+        );
+        assert!(!replaced_the_callee(&teams), "{:?}", teams.verbs);
+    }
+
+    /// A target that refuses is what the other node is told, with the call left as it was, and the leg is kept
+    /// as one the target did not take. The control is the target that answers.
+    #[tokio::test]
+    async fn a_relayed_transfer_whose_target_refuses_is_reported_as_declined_and_the_call_goes_on()
+    {
+        use siphon_pbx_core::transfer_relay::TransferAnswer;
+        let refused = asked_about_by_another_node(
+            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("203"),
+            asking_about("leg-1", "sip:202@office.test"),
+            vec![the_relayed_target_refused(486)],
+            an_answered_hop_leg(),
+        )
+        .await;
+        assert_eq!(
+            refused.relayed_answers,
+            vec![Ok(TransferAnswer::Declined {
+                code: 486,
+                reason: "Transfer Target Unavailable".to_owned()
+            })]
+        );
+        let legs: Vec<_> = refused
+            .records
+            .iter()
+            .flat_map(|record| record.legs.iter())
+            .filter(|leg| leg.kind == LegKind::Transfer)
+            .collect();
+        assert_eq!(legs.len(), 1, "{:?}", refused.records);
+        assert_eq!(
+            legs[0].ended.as_ref().map(|ended| ended.outcome),
+            Some(LegOutcome::Rejected)
         );
     }
 
@@ -30830,10 +31501,69 @@ pub(crate) mod tests {
         assert!(!CallerOrigin::Elsewhere.is_browser());
     }
 
-    /// A transfer the remote phone asks for is refused at once, rather than left to siphon-sip's deadline.
-    #[tokio::test]
-    async fn a_transfer_asked_for_by_a_phone_rung_for_a_hop_is_refused() {
-        let finished = run_call_with(
+    /// What the node that owns a call answers a phone's node about a transfer, scripted: `None` is an owner
+    /// that never answers. Every ask is kept.
+    struct FakeRelay {
+        answer: Option<
+            Result<
+                siphon_pbx_core::transfer_relay::TransferAnswer,
+                siphon_pbx_core::transfer_relay::RelayError,
+            >,
+        >,
+        asked: Mutex<Vec<(String, siphon_pbx_core::transfer_relay::TransferAsk)>>,
+    }
+
+    impl FakeRelay {
+        fn answering(
+            answer: Result<
+                siphon_pbx_core::transfer_relay::TransferAnswer,
+                siphon_pbx_core::transfer_relay::RelayError,
+            >,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                answer: Some(answer),
+                asked: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn never_answering() -> Arc<Self> {
+            Arc::new(Self {
+                answer: None,
+                asked: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn asked(&self) -> Vec<(String, siphon_pbx_core::transfer_relay::TransferAsk)> {
+            self.asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl siphon_pbx_core::transfer_relay::TransferRelay for FakeRelay {
+        fn relay<'a>(
+            &'a self,
+            owner: &'a siphon_pbx_core::instances::NodeId,
+            ask: siphon_pbx_core::transfer_relay::TransferAsk,
+        ) -> siphon_pbx_core::transfer_relay::RelayFuture<
+            'a,
+            siphon_pbx_core::transfer_relay::TransferAnswer,
+        > {
+            self.asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((owner.to_string(), ask));
+            match self.answer.clone() {
+                Some(answer) => Box::pin(async move { answer }),
+                None => Box::pin(std::future::pending()),
+            }
+        }
+    }
+
+    /// A hop's phone answers and asks to transfer the call to 203, while `relay` is the node that owns it.
+    async fn a_hops_phone_transfers_to_203(relay: &Arc<FakeRelay>) -> Finished {
+        run_call_with(
             a_valid_hop(),
             hop_handover(),
             Plan {
@@ -30842,6 +31572,162 @@ pub(crate) mod tests {
                     "leg-1",
                     "sip:203@office.test",
                 )],
+                caller_hangs_up_after: Some(Duration::from_secs(90)),
+                transfer_relay: Some(
+                    Arc::clone(relay) as Arc<dyn siphon_pbx_core::transfer_relay::TransferRelay>
+                ),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await
+    }
+
+    fn the_transfer_report(finished: &Finished) -> Vec<(u16, String)> {
+        finished
+            .verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::CompleteRefer(code, reason) => Some((*code, reason.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// **A transfer the phone on another node asks for is the owner's to carry out.** The phone's node
+    /// accepts the REFER to report on later, asks the node that sent the hop about the hop's own leg, and
+    /// reports what it answered, so nothing is refused by a node that cannot judge it.
+    #[tokio::test(start_paused = true)]
+    async fn a_transfer_asked_for_by_a_phone_rung_for_a_hop_is_asked_of_the_node_that_owns_the_call_and_reported()
+     {
+        use siphon_pbx_core::transfer_relay::TransferAnswer;
+        let relay = FakeRelay::answering(Ok(TransferAnswer::Carried));
+        let finished = a_hops_phone_transfers_to_203(&relay).await;
+        let asked = relay.asked();
+        let [(owner, ask)] = asked.as_slice() else {
+            panic!("expected one ask of the owner, got {asked:?}");
+        };
+        assert_eq!(owner, "node-a", "the node that sent the hop owns the call");
+        assert_eq!(
+            ask.leg, "e2e-1@example.invalid",
+            "the hop's own Call-ID names the leg: nothing else of the phone's is believed"
+        );
+        assert_eq!(ask.refer_to, "sip:203@office.test");
+        assert!(!ask.attended);
+        assert!(
+            finished.verbs.contains(&Verb::AcceptReferToReportLater(70)),
+            "the REFER is accepted to report on later, which is what outlasts the decision deadline: {:?}",
+            finished.verbs
+        );
+        assert_eq!(the_transfer_report(&finished), vec![(200, "OK".to_owned())]);
+        assert!(
+            declines(&finished).is_empty(),
+            "nothing is refused by the node that cannot judge it: {:?}",
+            declines(&finished)
+        );
+    }
+
+    /// The owner refuses it, and the phone is told what the owner chose, which is the verdict a phone of the
+    /// owner's own would have had. The positive control is the owner carrying it out, in the test above.
+    #[tokio::test(start_paused = true)]
+    async fn the_owners_refusal_of_a_transfer_is_what_the_phone_is_told() {
+        use siphon_pbx_core::transfer_relay::TransferAnswer;
+        let relay = FakeRelay::answering(Ok(TransferAnswer::Declined {
+            code: 403,
+            reason: "Transfer Forbidden".to_owned(),
+        }));
+        let finished = a_hops_phone_transfers_to_203(&relay).await;
+        assert_eq!(
+            the_transfer_report(&finished),
+            vec![(403, "Transfer Forbidden".to_owned())]
+        );
+        assert_eq!(relay.asked().len(), 1);
+    }
+
+    /// A transfer target that did not take the call is reported with the owner's own status, as one that was
+    /// placed here would have been.
+    #[tokio::test(start_paused = true)]
+    async fn a_status_outside_the_failure_range_from_the_owner_is_reported_as_a_refusal() {
+        use siphon_pbx_core::transfer_relay::TransferAnswer;
+        let relay = FakeRelay::answering(Ok(TransferAnswer::Declined {
+            code: 100,
+            reason: "Odd".to_owned(),
+        }));
+        let finished = a_hops_phone_transfers_to_203(&relay).await;
+        assert_eq!(
+            the_transfer_report(&finished),
+            vec![(603, "Odd".to_owned())]
+        );
+    }
+
+    /// **An owner that does not answer in time is reported with this node's own phrase**, inside the time the
+    /// REFER was accepted for, so the phone reads this node's decision and never siphon-sip's own `503` for a
+    /// transfer nobody reported on. The control: an owner that does answer is reported with its own.
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_that_does_not_answer_a_transfer_in_time_is_reported_with_this_nodes_own_phrase()
+     {
+        let relay = FakeRelay::never_answering();
+        let finished = a_hops_phone_transfers_to_203(&relay).await;
+        assert_eq!(
+            the_transfer_report(&finished),
+            vec![(
+                crate::cluster::TRANSFER_OWNER_SILENT.0,
+                crate::cluster::TRANSFER_OWNER_SILENT.1.to_owned()
+            )]
+        );
+        assert_eq!(
+            relay.asked().len(),
+            1,
+            "the owner was asked, and did not answer"
+        );
+        // The same when the owner cannot be reached at all.
+        let unreachable = FakeRelay::answering(Err(
+            siphon_pbx_core::transfer_relay::RelayError::Unreachable("refused".to_owned()),
+        ));
+        let finished = a_hops_phone_transfers_to_203(&unreachable).await;
+        assert_eq!(
+            the_transfer_report(&finished),
+            vec![(
+                crate::cluster::TRANSFER_OWNER_SILENT.0,
+                crate::cluster::TRANSFER_OWNER_SILENT.1.to_owned()
+            )]
+        );
+    }
+
+    /// An owner that holds no such call (it ended, or moved) is reported as that, not as silence.
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_with_no_such_call_is_reported_as_that() {
+        let relay =
+            FakeRelay::answering(Err(siphon_pbx_core::transfer_relay::RelayError::NoSuchCall));
+        let finished = a_hops_phone_transfers_to_203(&relay).await;
+        assert_eq!(
+            the_transfer_report(&finished),
+            vec![(
+                crate::cluster::TRANSFER_OWNER_GONE.0,
+                crate::cluster::TRANSFER_OWNER_GONE.1.to_owned()
+            )]
+        );
+    }
+
+    /// **A REFER from the far end of a call-out hop is still refused out loud**: that end is a carrier, and
+    /// nobody is asked. The control is the ring hop above, whose phone is asked.
+    #[tokio::test(start_paused = true)]
+    async fn a_transfer_asked_for_by_the_far_end_of_a_call_out_hop_is_refused_and_nobody_is_asked()
+    {
+        let relay =
+            FakeRelay::answering(Ok(siphon_pbx_core::transfer_relay::TransferAnswer::Carried));
+        let finished = run_call_with(
+            a_valid_trunk_hop(Some("+15550123")),
+            trunk_hop_handover(),
+            Plan {
+                ring: Some(RingResult::Answered),
+                while_connected: vec![pressed_transfer_from_the_leg(
+                    "leg-1",
+                    "sip:203@office.test",
+                )],
+                transfer_relay: Some(
+                    Arc::clone(&relay) as Arc<dyn siphon_pbx_core::transfer_relay::TransferRelay>
+                ),
                 ..Plan::default()
             },
             FakeHistory::default(),
@@ -30851,6 +31737,35 @@ pub(crate) mod tests {
             declines(&finished),
             vec![crate::cluster::TRANSFER_FROM_A_HOP]
         );
+        assert!(relay.asked().is_empty(), "{:?}", relay.asked());
+        assert!(the_transfer_report(&finished).is_empty());
+    }
+
+    /// A call that ends while its owner is being asked leaves nothing to report on, and the hop ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_hop_that_ends_while_the_owner_is_being_asked_is_over_without_a_report() {
+        let relay = FakeRelay::never_answering();
+        let finished = run_call_with(
+            a_valid_hop(),
+            hop_handover(),
+            Plan {
+                ring: Some(RingResult::Answered),
+                while_connected: vec![pressed_transfer_from_the_leg(
+                    "leg-1",
+                    "sip:203@office.test",
+                )],
+                transfer_relay: Some(
+                    Arc::clone(&relay) as Arc<dyn siphon_pbx_core::transfer_relay::TransferRelay>
+                ),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.summary.ending, Ending::ClusterHop);
+        assert_eq!(relay.asked().len(), 1);
+        assert!(the_transfer_report(&finished).is_empty());
+        assert_eq!(finished.live_calls_left, 0);
     }
 
     // ── A call out through a trunk another node owns ───────────────────────────────────────────────────

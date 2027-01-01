@@ -64,6 +64,7 @@ pub use call_event_stream::{
 };
 pub use client_address::{ClientAddress, FORWARDED_FOR, client_address};
 pub use cluster_busy::ClusterBusyView;
+pub use cluster_calls::ClusterTransferRelay;
 pub use cluster_calls::{Clock, DeadPeers, monotonic_clock};
 pub use cluster_queue_hop::ClusterQueueTransport;
 pub use error::ApiError;
@@ -371,6 +372,10 @@ fn cluster_calls_router() -> Router<AppState> {
         .route(
             "/cluster/calls/live/translation",
             post(cluster_calls::translate_here),
+        )
+        .route(
+            "/cluster/calls/live/transfer",
+            post(cluster_calls::transfer_here),
         )
         .layer(DefaultBodyLimit::max(4 * 1024))
         .merge(cluster_queue_hop::router())

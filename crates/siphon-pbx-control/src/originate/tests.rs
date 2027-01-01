@@ -1016,6 +1016,7 @@ impl CallControl for FakeControl {
         _presented: Option<PresentedCaller>,
         _survivor: CallerOrigin,
         _browser_only: bool,
+        _via: crate::control::TransferVia,
     ) -> VerbFuture<'_> {
         self.other("accept_refer_to_aor")
     }
@@ -1024,14 +1025,31 @@ impl CallControl for FakeControl {
         _leg: NodeLeg,
         _presented: Option<PresentedCaller>,
         _survivor: CallerOrigin,
+        _via: crate::control::TransferVia,
     ) -> VerbFuture<'_> {
         self.other("accept_refer_to_node")
     }
-    fn accept_refer_out(&self, _leg: OutboundLeg, _survivor: CallerOrigin) -> VerbFuture<'_> {
+    fn accept_refer_out(
+        &self,
+        _leg: OutboundLeg,
+        _survivor: CallerOrigin,
+        _via: crate::control::TransferVia,
+    ) -> VerbFuture<'_> {
         self.other("accept_refer_out")
     }
-    fn accept_refer_to_teams(&self, _leg: TeamsLeg, _survivor: CallerOrigin) -> VerbFuture<'_> {
+    fn accept_refer_to_teams(
+        &self,
+        _leg: TeamsLeg,
+        _survivor: CallerOrigin,
+        _via: crate::control::TransferVia,
+    ) -> VerbFuture<'_> {
         self.other("accept_refer_to_teams")
+    }
+    fn accept_refer_to_report_later(&self, _timeout_secs: u32) -> VerbFuture<'_> {
+        self.other("accept_refer_to_report_later")
+    }
+    fn complete_refer(&self, _code: u16, _reason: String) -> VerbFuture<'_> {
+        self.other("complete_refer")
     }
     fn detach_bot(&self) -> VerbFuture<'_> {
         self.other("detach_bot")

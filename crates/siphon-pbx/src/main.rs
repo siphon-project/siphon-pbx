@@ -1169,6 +1169,9 @@ async fn serve(
             registration.node.clone(),
         ));
     let cluster_busy = Arc::new(siphon_pbx_core::cluster_busy::ClusterBusySlot::default());
+    // What a phone rung through another node asks that node's call actors with when it transfers the call:
+    // the call actors are built before the API's state, which is what reaches the other nodes.
+    let transfer_relay = Arc::new(siphon_pbx_core::transfer_relay::TransferRelaySlot::default());
     // Whether siphon-sip's script challenges an INVITE that came on no registration's connection: the call
     // resolver's answer, set once it is built below; until then (and on a node without telephony) every INVITE
     // passes.
@@ -1412,6 +1415,8 @@ async fn serve(
                     database.clone(),
                 )),
                 call_events: Arc::new(call_events),
+                transfer_relay: Arc::clone(&transfer_relay)
+                    as Arc<dyn siphon_pbx_core::transfer_relay::TransferRelay>,
             };
             let originator = siphon_pbx_control::originate::Originator::new(
                 services.clone(),
@@ -1674,6 +1679,10 @@ async fn serve(
     cluster_busy.set(Arc::new(ClusterBusyView::new(
         state.clone(),
         Arc::clone(&offer_claims),
+    )));
+    // And what asks another node's call to carry out a transfer a phone rung through this node asked for.
+    transfer_relay.set(Arc::new(siphon_pbx_api::ClusterTransferRelay::new(
+        state.clone(),
     )));
     // And what reaches the other nodes with a queue's messages, over the same signed requests.
     queue_transport.set(Arc::new(siphon_pbx_api::ClusterQueueTransport::new(
