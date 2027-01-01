@@ -119,7 +119,7 @@ impl Calling<'_> {
                         vec![leg],
                         self.caller_origin,
                         RING_MS,
-                        WhenAnswered::BridgeOntoTheCallersAnchor,
+                        WhenAnswered::BridgeOntoARelayingCaller,
                     )
                     .await;
             }
@@ -135,7 +135,7 @@ impl Calling<'_> {
                 RING_MS,
                 self.privacy_headers(),
                 presented,
-                WhenAnswered::BridgeOntoTheCallersAnchor,
+                WhenAnswered::BridgeOntoARelayingCaller,
                 self.caller_origin,
             )
             .await

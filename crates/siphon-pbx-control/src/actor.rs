@@ -35513,7 +35513,9 @@ pub(crate) mod tests {
         let dialled = at_verb(&finished, |verb| {
             matches!(
                 verb,
-                Verb::Dial(targets, _, _, WhenAnswered::BridgeOntoTheCallersAnchor)
+                // Offered late: the caller still relays to the consult's party since the join, and siphon-sip
+                // refuses an early offer from such a session (`caller_relaying`).
+                Verb::Dial(targets, _, _, WhenAnswered::BridgeOntoARelayingCaller)
                     if matches!(targets.as_slice(), [RingTarget::Aor(aor)] if aor == "sip:202@office.test")
             )
         });
