@@ -1157,6 +1157,32 @@ Body:
 It is **not idempotent**: owning a number the organisation already owns is the 409 above, so a provisioning system
 that retries reads the list first, or treats that 409 as done once it has checked whose it is.
 
+### `PATCH /operator/organisations/{organisation}/owned-numbers/{entry}`
+
+Scope `numbers:write`. **Move an entry to another of the organisation's trunks, relabel it, or both, in one step.**
+`{entry}` is the `id` the list gives. Body, with at least one field:
+
+| Field | Type | |
+| --- | --- | --- |
+| `trunk_id` | string | Optional. The id of one of the organisation's trunks to assign the entry to. Left out, the trunk stays. It is named `trunk` on the entry as it is read and added, and `trunk_id` here. |
+| `label` | string | Optional. At most 100 characters; an empty string takes the label off. Left out, the label stays. |
+
+```json
+{ "trunk_id": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "label": "Reception" }
+```
+
+It is one transaction and one row: **the organisation owns the number before, during and after**, so a call to it is
+never refused for want of an owner, and a failed request changes nothing. The entry keeps its `id` and **the flow
+the number is attached to is not touched**. A trunk that loses a number it presented stops presenting it, as when
+the entry is removed.
+
+- **200** and the entry, as the list reads it.
+- 403 `missing_scope`: the token lacks `numbers:write`.
+- 404 `not_found`: no such organisation, no such entry, or a `trunk_id` that is not one of its trunks (another
+  organisation's trunk is not found either). Nothing is written.
+- 422 `invalid`: neither field given, or a label over the limit.
+- 422 `bad_request`: a field this route does not take.
+
 ### `DELETE /operator/organisations/{organisation}/owned-numbers/{entry}`
 
 Scope `numbers:write`. Take an entry out of the organisation's own numbers; `{entry}` is the `id` the list gives.

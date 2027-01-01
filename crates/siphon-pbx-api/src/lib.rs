@@ -52,7 +52,7 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, delete, get, post, put};
+use axum::routing::{any, delete, get, patch, post, put};
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::hostnames::PublicAddress;
 use siphon_pbx_core::message_waiting;
@@ -885,7 +885,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/operator/organisations/{id}/owned-numbers/{entry}",
-            delete(routes::numbers::operator_remove_owned),
+            patch(routes::numbers::operator_amend_owned)
+                .delete(routes::numbers::operator_remove_owned),
         )
         // An organisation's transfer destinations, which a provisioning system sets from its own records. Written
         // into the organisation's own audit log as the operator.

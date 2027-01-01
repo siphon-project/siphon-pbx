@@ -355,6 +355,9 @@ mod tests {
                 reads_as::<numbers::Target>
             }
             ("POST", "/operator/organisations/{id}/owned-numbers") => reads_as::<NumberEntry>,
+            ("PATCH", "/operator/organisations/{id}/owned-numbers/{entry}") => {
+                reads_as::<siphon_pbx_core::numbers::Amendment>
+            }
             ("PUT", "/operator/voice-bot") => reads_as::<DeploymentVoiceBotSettings>,
             ("PUT", "/operator/translator") => reads_as::<DeploymentTranslatorSettings>,
             ("POST", "/operator/voice-bot/default-flow") => {

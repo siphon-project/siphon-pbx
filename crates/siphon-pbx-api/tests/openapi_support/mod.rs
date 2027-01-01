@@ -60,7 +60,7 @@ pub fn operations(document: &Value) -> Vec<(String, String, &Value)> {
     let mut found = Vec::new();
     for (path, item) in document["paths"].as_object().expect("paths") {
         for (method, operation) in item.as_object().expect("a path item") {
-            if matches!(method.as_str(), "get" | "put" | "post" | "delete") {
+            if matches!(method.as_str(), "get" | "put" | "post" | "patch" | "delete") {
                 found.push((method.to_uppercase(), path.clone(), operation));
             }
         }

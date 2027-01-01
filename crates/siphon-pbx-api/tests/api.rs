@@ -17826,7 +17826,7 @@ fn organisation_routes() -> Vec<(&'static str, String)> {
             .replace("{position}", "1")
             .replace("{kind}", "mark");
         assert!(!filled.contains('{'), "an unfilled parameter in {path}");
-        for method in ["get", "post", "put", "delete"] {
+        for method in ["get", "post", "put", "patch", "delete"] {
             let call = format!("{method}(");
             let mounted = chunk.match_indices(&call).any(|(at, _)| {
                 at == 0
@@ -47245,6 +47245,15 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         .to_owned();
     api.call(
         &mut operator,
+        "PATCH",
+        &format!("{by_id}/owned-numbers/{{entry}}"),
+        &[("id", &id), ("entry", &entry)],
+        Some(json!({ "label": "Front desk" })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
         "DELETE",
         &format!("{by_id}/owned-numbers/{{entry}}"),
         &[("id", &id), ("entry", &entry)],
@@ -59777,5 +59786,167 @@ async fn an_operator_reads_each_trunks_registration_aggregated_over_the_live_nod
         registration_of(&again, &plain_id)["state"],
         "not_registering"
     );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_token_moves_an_owned_number_to_another_trunk_in_one_request_and_keeps_its_flow()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (_theirs, other_id) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let (writer, _) = operator_token(
+        &mut operator,
+        "Number writer",
+        &["numbers:write", "trunks:write"],
+    )
+    .await;
+    let (reader, _) = operator_token(&mut operator, "Number reader", &["numbers:read"]).await;
+    let flow = publish_closed_line(&mut office).await;
+    let number = "+15570120";
+    let mut trunk_ids = Vec::new();
+    for (organisation, name, network) in [
+        (&id, "First", "198.51.100.0/25"),
+        (&id, "Second", "198.51.100.128/25"),
+        (&other_id, "Theirs", "203.0.113.0/24"),
+    ] {
+        let made = operator
+            .as_a_program(
+                "PUT",
+                &trunk_by_name(organisation, name),
+                &writer,
+                Some(address_trunk(name, &[network])),
+            )
+            .await;
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+        trunk_ids.push(made.body["id"].as_str().expect("id").to_owned());
+    }
+    let (first, second, theirs) = (&trunk_ids[0], &trunk_ids[1], &trunk_ids[2]);
+    let owned = operator
+        .as_a_program(
+            "POST",
+            &owned_numbers_path(&id),
+            &writer,
+            Some(json!({ "from": number, "label": "Reception", "trunk": first })),
+        )
+        .await;
+    assert_eq!(owned.status, StatusCode::CREATED, "{}", owned.body);
+    let entry = owned.body["id"].as_str().expect("id").to_owned();
+    let entry_path = format!("{}/{entry}", owned_numbers_path(&id));
+    let attached = operator
+        .as_a_program(
+            "PUT",
+            &number_path(&id, number),
+            &writer,
+            Some(json!({ "flow_id": flow })),
+        )
+        .await;
+    assert_eq!(attached.status, StatusCode::CREATED, "{}", attached.body);
+
+    // A trunk that is not the organisation's is not found, and nothing moves: the control for the move below.
+    let foreign = operator
+        .as_a_program(
+            "PATCH",
+            &entry_path,
+            &writer,
+            Some(json!({ "trunk_id": theirs })),
+        )
+        .await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
+    let unchanged = operator
+        .as_a_program("GET", &owned_numbers_path(&id), &reader, None)
+        .await;
+    let entry_of = |listed: &Reply| -> Value {
+        listed
+            .body
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|candidate| candidate["id"] == json!(entry))
+            .expect("the entry is listed")
+            .clone()
+    };
+    assert_eq!(entry_of(&unchanged)["trunk"], json!(first));
+
+    // The move: one request, the same entry, the new trunk, and the number still led to its flow.
+    let moved = operator
+        .as_a_program(
+            "PATCH",
+            &entry_path,
+            &writer,
+            Some(json!({ "trunk_id": second })),
+        )
+        .await;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
+    assert_eq!(moved.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(moved.body["id"], json!(entry));
+    assert_eq!(moved.body["trunk"], json!(second));
+    assert_eq!(moved.body["label"], "Reception");
+    assert_eq!(moved.body["from"], number);
+    let listed = operator
+        .as_a_program("GET", &owned_numbers_path(&id), &reader, None)
+        .await;
+    assert_eq!(entry_of(&listed), moved.body);
+    let routed = operator
+        .as_a_program("GET", &numbers_path(&id), &reader, None)
+        .await;
+    assert_eq!(routed.status, StatusCode::OK, "{}", routed.body);
+    assert!(
+        routed.body["numbers"]
+            .as_array()
+            .is_some_and(|claimed| claimed
+                .iter()
+                .any(|claim| claim["number"] == number && claim["flow_id"] == json!(flow))),
+        "{}",
+        routed.body
+    );
+
+    // A label on its own leaves the trunk, and an empty one takes the label off.
+    let relabelled = operator
+        .as_a_program(
+            "PATCH",
+            &entry_path,
+            &writer,
+            Some(json!({ "label": "Desk" })),
+        )
+        .await;
+    assert_eq!(relabelled.status, StatusCode::OK, "{}", relabelled.body);
+    assert_eq!(relabelled.body["label"], "Desk");
+    assert_eq!(relabelled.body["trunk"], json!(second));
+    let unlabelled = operator
+        .as_a_program("PATCH", &entry_path, &writer, Some(json!({ "label": "" })))
+        .await;
+    assert_eq!(unlabelled.body["label"], Value::Null);
+    assert_eq!(unlabelled.body["trunk"], json!(second));
+
+    // Refusals: nothing to change, an unknown field, an unknown entry, and a reader.
+    for body in [json!({}), json!({ "flow": "x" })] {
+        let refused = operator
+            .as_a_program("PATCH", &entry_path, &writer, Some(body))
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            refused.body
+        );
+    }
+    let unknown = operator
+        .as_a_program(
+            "PATCH",
+            &format!(
+                "{}/00000000-0000-4000-8000-0000000000dd",
+                owned_numbers_path(&id)
+            ),
+            &writer,
+            Some(json!({ "label": "x" })),
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+    let forbidden = operator
+        .as_a_program("PATCH", &entry_path, &reader, Some(json!({ "label": "x" })))
+        .await;
+    assert_eq!(error_code(&forbidden), "missing_scope");
     test.finish().await.expect("cleanup");
 }

@@ -452,6 +452,11 @@ pub const ROUTES: &[Route] = &[
         NUMBERS_WRITE,
     ),
     route(
+        "PATCH",
+        "/operator/organisations/{id}/owned-numbers/{entry}",
+        NUMBERS_WRITE,
+    ),
+    route(
         "DELETE",
         "/operator/organisations/{id}/owned-numbers/{entry}",
         NUMBERS_WRITE,
@@ -851,6 +856,7 @@ mod tests {
                 ("get(", "GET"),
                 ("post(", "POST"),
                 ("put(", "PUT"),
+                ("patch(", "PATCH"),
                 ("delete(", "DELETE"),
             ] {
                 let named = body.match_indices(word).any(|(at, _)| {

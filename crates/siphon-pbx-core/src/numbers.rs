@@ -341,6 +341,62 @@ pub async fn assign(
     id: &OrganisationNumberId,
     trunk: Option<&TrunkId>,
 ) -> Result<OrganisationNumber> {
+    change(database, by, tenant, id, Some(trunk), None).await
+}
+
+/// What an operator changes about an entry in one request: the trunk it is assigned to and its label. What is
+/// left out stays as it is, and the flow the number is attached to is no part of it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Amendment {
+    /// Move the entry to this trunk of the organisation.
+    #[serde(default)]
+    pub trunk_id: Option<TrunkId>,
+    /// The new label; an empty one takes the label off.
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// Move an entry to another trunk and/or relabel it, in one transaction: the entry keeps its id and its
+/// number, so the organisation owns the number throughout and a flow that claims it is untouched. A trunk that
+/// loses a number it presented stops presenting it, as for [`assign`]. Nothing at all to change is refused.
+pub async fn amend(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &OrganisationNumberId,
+    amendment: &Amendment,
+) -> Result<OrganisationNumber> {
+    if amendment.trunk_id.is_none() && amendment.label.is_none() {
+        return Err(Error::Invalid(
+            "give a trunk_id, a label, or both: there is nothing to change".to_owned(),
+        ));
+    }
+    let label = match amendment.label.as_deref() {
+        Some(text) => Some(checked_label(Some(text))?),
+        None => None,
+    };
+    change(
+        database,
+        by,
+        tenant,
+        id,
+        amendment.trunk_id.as_ref().map(Some),
+        label,
+    )
+    .await
+}
+
+/// The one write of an entry's trunk and label. `trunk` and `label` are `None` to leave the column as it is,
+/// and `Some(None)` to clear it.
+async fn change(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &OrganisationNumberId,
+    trunk: Option<Option<&TrunkId>>,
+    label: Option<Option<String>>,
+) -> Result<OrganisationNumber> {
     check_id(id)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
@@ -351,37 +407,57 @@ pub async fn assign(
         )
         .await?
         .ok_or(Error::NotFound("organisation"))?;
-    if let Some(trunk) = trunk {
+    if let Some(Some(trunk)) = trunk {
         ensure_trunk(&transaction, tenant, trunk).await?;
     }
-    let trunk_text = trunk.map(TrunkId::as_str);
+    let change_trunk = trunk.is_some();
+    let trunk_text = trunk.flatten().map(TrunkId::as_str);
+    let change_label = label.is_some();
+    let label_text = label.flatten();
     let row = transaction
         .query_opt(
-            "UPDATE organisation_numbers SET trunk_id = $3::text::uuid
+            "UPDATE organisation_numbers
+                SET trunk_id = CASE WHEN $3 THEN $4::text::uuid ELSE trunk_id END,
+                    label = CASE WHEN $5 THEN $6 ELSE label END
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
              RETURNING id::text, lower(span)::text, (upper(span) - 1)::text, label, trunk_id::text,
                        created_at",
-            &[&tenant.as_str(), &id.as_str(), &trunk_text],
+            &[
+                &tenant.as_str(),
+                &id.as_str(),
+                &change_trunk,
+                &trunk_text,
+                &change_label,
+                &label_text,
+            ],
         )
         .await?
         .ok_or(Error::NotFound("number"))?;
-    let assigned = from_row(&row)?;
+    let changed = from_row(&row)?;
     let cleared = clear_stranded_presented_numbers(&transaction, tenant).await?;
-    audit::record(
-        &transaction,
-        Some(tenant),
-        by,
-        "number.assigned",
-        &format!(
-            "{} to {}",
-            describe_entry(&assigned),
-            trunk_text.unwrap_or("no trunk")
+    let (action, detail) = match (change_trunk, change_label) {
+        (true, false) => (
+            "number.assigned",
+            format!(
+                "{} to {}",
+                describe_entry(&changed),
+                trunk_text.unwrap_or("no trunk")
+            ),
         ),
-    )
-    .await?;
+        _ => (
+            "number.amended",
+            format!(
+                "{}: trunk {}, label {}",
+                describe_entry(&changed),
+                changed.trunk.as_ref().map_or("none", TrunkId::as_str),
+                changed.label.as_deref().unwrap_or("none")
+            ),
+        ),
+    };
+    audit::record(&transaction, Some(tenant), by, action, &detail).await?;
     record_cleared(&transaction, tenant, by, &cleared).await?;
     transaction.commit().await?;
-    Ok(assigned)
+    Ok(changed)
 }
 
 fn describe_entry(entry: &OrganisationNumber) -> String {

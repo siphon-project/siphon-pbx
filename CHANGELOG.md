@@ -26,6 +26,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   /operator/organisations/{organisation}/default-outbound-flow` takes them as `"trunks": "inbound_first"` and
   `"caller_id": {"from": "called_number"}`; the flow editor, the flow schema and the simulator request (`inbound`) carry
   them. A divert refuses the new caller ID, and so does a dial out to WhatsApp either setting. No migration.
+- **An operator token can move an owned number to another trunk in one request.** `PATCH
+  /operator/organisations/{id}/owned-numbers/{entry}` (scope `numbers:write`) takes `trunk_id`, `label` or both, in
+  one transaction: the number stays owned throughout, the entry keeps its id and the flow it is attached to is not
+  touched. A trunk of another organisation or an unknown entry is a 404. No migration.
 - **A voice bot can answer the prepare step with a number, and the flow dials it.** `{"dial": "+15550142"}` in the
   ready post leaves a Prepare bot block by its new optional port `dial`, or by `dial_record` when the bot also sends
   `"record": true` (by `dial` when only that is connected). The number is in the variable `prepared.number`, and a
