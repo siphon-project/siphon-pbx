@@ -24,6 +24,7 @@ import { LISTEN_SAMPLE_RATES } from "../flow/model";
 import type { Block, BotPool, CalleeLanguage, CallerId, CallHandlingChange, DivertReason, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, NumberRange, RejectCause, SpokenOption } from "../flow/model";
 import {
   CALLER_ID_LABELS,
+  DIVERT_CALLER_IDS,
   DIVERT_REASON_LABELS,
   DIVERT_REASONS,
   freeDigits,
@@ -1578,7 +1579,7 @@ function Settings({
                     });
                   }}
                 >
-                  {(Object.keys(CALLER_ID_LABELS) as CallerId["from"][]).map((from) => (
+                  {DIVERT_CALLER_IDS.map((from) => (
                     <option key={from} value={from}>
                       {CALLER_ID_LABELS[from]}
                     </option>
@@ -1775,6 +1776,7 @@ function Settings({
                         whatsapp: { business_number: "" },
                         trunks: [],
                         every_outbound_trunk: undefined,
+                        inbound_trunk_first: undefined,
                         number: { form: "e164" },
                         caller_id: { from: "trunk" },
                       }
@@ -1834,6 +1836,12 @@ function Settings({
             {block.every_outbound_trunk ? null : (
               <TrunkSwitches directory={directory} value={block.trunks} onChange={(trunks) => onChange({ ...block, trunks })} />
             )}
+            <SwitchRow
+              label="Try the trunk the call came in on first"
+              hint="A call that arrived over one of your trunks leaves over that one first, then the others in the order above. A call from a phone, or placed through the API, keeps the order."
+              on={block.inbound_trunk_first === true}
+              onChange={(on) => onChange({ ...block, inbound_trunk_first: on ? true : undefined })}
+            />
           </Field>
           <Field label="Send the number as" hint="What the carrier expects on the wire.">
             <select
@@ -1876,7 +1884,7 @@ function Settings({
               </Field>
             </>
           ) : null}
-          <Field label="Show the far end" hint="A carrier will not present a number it did not assign; anything else may arrive withheld. Whoever is calling shows the calling extension's own caller ID, or the trunk's number when it has none.">
+          <Field label="Show the far end" hint="A carrier will not present a number it did not assign; anything else may arrive withheld. Whoever is calling shows the calling extension's own caller ID, or the trunk's number when it has none. The number that was dialled shows it when it is assigned to the trunk the call leaves through, and the trunk's own number otherwise.">
             <select
               className="select"
               value={block.caller_id.from}

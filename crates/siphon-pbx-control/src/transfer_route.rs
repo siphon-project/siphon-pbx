@@ -47,7 +47,7 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use siphon_pbx_core::TenantId;
 use siphon_pbx_flow::directory::Directory;
-use siphon_pbx_flow::executor::{CallExecutor, CallInfo, Command, Event, LoadedFlow};
+use siphon_pbx_flow::executor::{CallExecutor, CallInfo, Command, Event, InboundLeg, LoadedFlow};
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::model::{CallerId, Flow};
 
@@ -84,6 +84,9 @@ pub enum Routed {
 /// What the organisation's outbound flow does with `number`, for a transfer whose surviving party is
 /// `caller_number`.
 ///
+/// `inbound` is the leg the surviving party's call arrived on, when it came in over one of the organisation's
+/// trunks: what the flow's dial out reads to try that trunk first or to present the number that was dialled.
+///
 /// `caller_number` is the party that stays on the call — the one who will be talking to the
 /// transferred-to number — because that is who the flow's own `Match` blocks and its "show the
 /// caller's number" caller-ID setting are about. It is not the referring phone: the referrer is
@@ -95,6 +98,7 @@ pub async fn route_a_transfer_out<Flows: LiveFlows + ?Sized>(
     directory: &(dyn Directory + Sync),
     number: &str,
     caller_number: &str,
+    inbound: Option<&InboundLeg>,
     now: Timestamp,
 ) -> Routed {
     let call = CallInfo {
@@ -103,6 +107,7 @@ pub async fn route_a_transfer_out<Flows: LiveFlows + ?Sized>(
         caller_withheld: false,
         caller_name: String::new(),
         dialled_number: number.to_owned(),
+        inbound: inbound.cloned(),
     };
     let (mut executor, mut commands) = CallExecutor::start(Arc::clone(flow), call, now, directory);
     // The first command that is not bookkeeping. A timer is the executor arming its own clock and says
@@ -320,6 +325,7 @@ mod tests {
                 &directory(),
                 "+15550199",
                 "+15550142",
+                None,
                 at()
             )
             .await,
@@ -343,6 +349,7 @@ mod tests {
             &directory(),
             "+15550199",
             "+15550142",
+            None,
             at(),
         )
         .await
@@ -368,6 +375,7 @@ mod tests {
                 &directory(),
                 "+15550199",
                 "+15550142",
+                None,
                 at()
             )
             .await,
@@ -396,6 +404,7 @@ mod tests {
         Block::DialOut(DialOut {
             trunks: vec![TrunkId::from("main")],
             every_outbound_trunk: false,
+            inbound_trunk_first: false,
             whatsapp: None,
             to: None,
             number: NumberForm::AsDialled,
@@ -426,6 +435,7 @@ mod tests {
                 &directory(),
                 "+15550199",
                 "+15550142",
+                None,
                 at()
             )
             .await,
@@ -448,6 +458,7 @@ mod tests {
                     Block::DialOut(DialOut {
                         trunks: Vec::new(),
                         every_outbound_trunk: false,
+                        inbound_trunk_first: false,
                         whatsapp: Some(siphon_pbx_flow::model::DialOutWhatsApp {
                             business_number: "+15550123".to_owned(),
                         }),
@@ -471,6 +482,7 @@ mod tests {
             &directory().with_whatsapp_number_placing_calls("+15550123"),
             "+15550199",
             "+15550142",
+            None,
             at(),
         )
         .await;
@@ -491,6 +503,7 @@ mod tests {
                 &directory(),
                 "+15550199",
                 "+15550142",
+                None,
                 at()
             )
             .await,
@@ -520,6 +533,7 @@ mod tests {
                 &with_trunks,
                 "+15550199",
                 "+15550142",
+                None,
                 at()
             )
             .await,
@@ -538,6 +552,7 @@ mod tests {
             &directory(),
             "+15550199",
             "+15550142",
+            None,
             at(),
         )
         .await
@@ -560,6 +575,7 @@ mod tests {
                 &directory(),
                 "+15550199",
                 "+15550142",
+                None,
                 at()
             )
             .await,
@@ -591,6 +607,7 @@ mod tests {
             &directory(),
             "+15550199",
             "+15550142",
+            None,
             at(),
         )
         .await
@@ -625,6 +642,7 @@ mod tests {
             &directory(),
             "+15550199",
             "+15550142",
+            None,
             at(),
         )
         .await
@@ -650,6 +668,7 @@ mod tests {
                 &directory(),
                 "+15550199",
                 "+15550142",
+                None,
                 at()
             )
             .await,
@@ -705,6 +724,7 @@ mod tests {
                 &directory(),
                 "+15550199",
                 "995550142",
+                None,
                 at()
             )
             .await,
@@ -719,6 +739,7 @@ mod tests {
                 &directory(),
                 "+15550199",
                 "995550143",
+                None,
                 at()
             )
             .await,

@@ -23,6 +23,7 @@ fn dial_what_the_bot_says(bot: Option<&str>, pool: Option<BotPool>) -> Flow {
                 Block::DialOut(DialOut {
                     trunks: vec![TrunkId::from("carrier")],
                     every_outbound_trunk: false,
+                    inbound_trunk_first: false,
                     whatsapp: None,
                     to: Some(DialTo::Variable {
                         name: variable::PREPARED_NUMBER.to_owned(),
@@ -85,6 +86,7 @@ fn refusing_abroad_and_premium() -> Flow {
                 Block::DialOut(DialOut {
                     trunks: vec![TrunkId::from("carrier")],
                     every_outbound_trunk: false,
+                    inbound_trunk_first: false,
                     whatsapp: None,
                     to: None,
                     number: NumberForm::E164,

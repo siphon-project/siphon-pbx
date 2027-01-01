@@ -69,7 +69,10 @@ export type CallerId =
   | { from: "trunk" }
   | { from: "fixed"; number: string }
   | { from: "caller" }
-  | { from: "withheld" };
+  | { from: "withheld" }
+  // A dial out's alone: the number of ours the caller dialled, when it is assigned to the trunk the call leaves
+  // through, and the trunk's own number otherwise. Set bare; the call decides the rest.
+  | { from: "called_number" };
 
 export const NUMBER_FORM_LABELS: Record<NumberForm["form"], string> = {
   e164: "International (+31…)",
@@ -83,7 +86,11 @@ export const CALLER_ID_LABELS: Record<CallerId["from"], string> = {
   fixed: "A number of ours",
   caller: "Whoever is calling",
   withheld: "Withheld",
+  called_number: "The number that was dialled, on its own trunk",
 };
+
+/** The caller IDs a divert offers: it has no inbound trunk to read the dialled number against. */
+export const DIVERT_CALLER_IDS: CallerId["from"][] = ["trunk", "fixed", "caller", "withheld"];
 
 /** Where a divert sends the call. */
 export type DivertTarget =
@@ -236,6 +243,9 @@ export type Block =
       type: "dial_out";
       trunks: string[];
       every_outbound_trunk?: boolean;
+      // Set: the trunk the call came in on is tried first, when it carries calls out (and, where `trunks` is
+      // listed, is listed); a call with no inbound trunk keeps the order.
+      inbound_trunk_first?: boolean;
       // Set: the call goes to a WhatsApp user from this business number, through no trunk.
       whatsapp?: { business_number: string };
       // Set: the number a voice bot gave a Prepare bot block, instead of the one that was dialled.

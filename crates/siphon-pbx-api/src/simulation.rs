@@ -58,6 +58,10 @@ pub struct SimulateRequest {
     /// Defaults to the flow's first inbound number.
     #[serde(default)]
     dialled_number: Option<String>,
+    /// The trunk the call arrives over, by id, and the number it was placed to there: what a dial out set to try
+    /// the inbound trunk first, or to present the called number, reads. Left out, the call is a phone's.
+    #[serde(default)]
+    inbound: Option<siphon_pbx_flow::executor::InboundLeg>,
     #[serde(default)]
     keys: Vec<KeyPress>,
     #[serde(default)]
@@ -241,6 +245,7 @@ pub(crate) async fn run(
         caller_name: request.caller_name,
         caller_withheld: request.caller_withheld,
         dialled_number: dialled_number.clone(),
+        inbound: request.inbound,
         keys: request.keys,
         phones: request.phones,
         caller_hangs_up_at_ms: request.caller_hangs_up_at_ms,

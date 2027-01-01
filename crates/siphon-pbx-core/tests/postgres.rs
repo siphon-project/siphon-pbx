@@ -44584,6 +44584,132 @@ async fn the_default_outbound_flow_never_replaces_one_the_organisation_chose() {
     test.finish().await.expect("cleanup");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_default_outbound_flow_tries_the_inbound_trunk_first_and_presents_the_called_number_when_asked()
+ {
+    use siphon_pbx_core::default_outbound_flow::{self, DefaultOutboundFlow};
+    use siphon_pbx_flow::directory::Directory;
+    use siphon_pbx_flow::model::{Block, CallerId};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    // Two trunks and a number on the second: what "the number that belongs to the trunk" is read from.
+    let mut trunk_ids = Vec::new();
+    for (name, network) in [("Alpha", "198.51.100.0/24"), ("Beta", "203.0.113.0/24")] {
+        trunk_ids.push(
+            trunks::create(
+                database,
+                Actor::User(&administrator),
+                SecretAuthority::Granted,
+                &tenant,
+                None,
+                &ip_trunk(name, &[network]),
+            )
+            .await
+            .expect("trunk")
+            .id,
+        );
+    }
+    numbers::add(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &NumberEntry {
+            from: "+442079460131".to_owned(),
+            to: None,
+            label: None,
+            trunk: Some(trunk_ids[1].clone()),
+        },
+    )
+    .await
+    .expect("a number on the second trunk");
+    let directory = siphon_pbx_core::directory::load(database, &tenant, jiff::Timestamp::now())
+        .await
+        .expect("directory");
+    let flow_trunk =
+        |index: usize| siphon_pbx_flow::ids::TrunkId::from(trunk_ids[index].to_string());
+    assert!(directory.trunk_owns_number(&flow_trunk(1), "+442079460131"));
+    // The positive control beside the refusals: the same number is not the first trunk's, and another is
+    // nobody's.
+    assert!(!directory.trunk_owns_number(&flow_trunk(0), "+442079460131"));
+    assert!(!directory.trunk_owns_number(&flow_trunk(1), "+442079460132"));
+
+    // The request in the shape the integrator writes it.
+    let choice: DefaultOutboundFlow = serde_json::from_value(serde_json::json!({
+        "trunks": "inbound_first",
+        "caller_id": {"from": "called_number"},
+    }))
+    .expect("the request");
+    let created = default_outbound_flow::apply(database, &operator, &tenant, &choice)
+        .await
+        .expect("applied");
+    let stored = flows::get(database, &tenant, &created).await.expect("flow");
+    let dial_out = stored
+        .draft
+        .nodes
+        .iter()
+        .find_map(|node| match &node.block {
+            Block::DialOut(block) => Some(block.clone()),
+            _ => None,
+        })
+        .expect("a dial out");
+    assert!(dial_out.inbound_trunk_first);
+    assert!(dial_out.every_outbound_trunk);
+    assert_eq!(
+        dial_out.caller_id,
+        CallerId::CalledNumber {
+            number: None,
+            trunk: None
+        }
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_default_outbound_flow_is_as_it_always_was_when_the_request_asks_for_neither() {
+    use siphon_pbx_core::default_outbound_flow::{self, DefaultOutboundFlow};
+    use siphon_pbx_flow::model::{Block, CallerId};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let created = default_outbound_flow::apply(
+        database,
+        &operator,
+        &tenant,
+        &DefaultOutboundFlow::default(),
+    )
+    .await
+    .expect("applied");
+    let stored = flows::get(database, &tenant, &created).await.expect("flow");
+    let Some(Block::DialOut(dial_out)) = stored
+        .draft
+        .nodes
+        .iter()
+        .map(|node| node.block.clone())
+        .find(|block| matches!(block, Block::DialOut(_)))
+    else {
+        panic!("a dial out");
+    };
+    assert!(!dial_out.inbound_trunk_first);
+    assert_eq!(dial_out.caller_id, CallerId::Trunk);
+    // A request that sets the fields the call decides is refused, not ignored.
+    let wrong: DefaultOutboundFlow = serde_json::from_value(serde_json::json!({
+        "caller_id": {"from": "called_number", "number": "+15550102"},
+    }))
+    .expect("parses");
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    assert!(matches!(
+        default_outbound_flow::apply(database, &operator, &other, &wrong).await,
+        Err(Error::Invalid(_))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_default_flow_naming_the_operators_bot_is_never_written_over_by_the_update_of_default_flows()
  {

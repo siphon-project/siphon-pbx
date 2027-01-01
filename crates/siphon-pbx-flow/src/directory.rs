@@ -359,6 +359,13 @@ pub trait Directory {
     /// the rest and forgot this would answer "no trunk", and every forward to a number would fail as
     /// unreachable.
     fn forwarding_trunks(&self) -> &[TrunkId];
+    /// Whether `number` is one of the numbers assigned to `trunk`: the numbers the carrier delivers to the
+    /// organisation over it and lets it present. A number that cannot be held in the list (a short one) is
+    /// assigned to none.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::forwarding_trunks`] is: a wrapper that
+    /// forgot it would answer "no", and a called-number caller ID would quietly fall back on every call.
+    fn trunk_owns_number(&self, trunk: &TrunkId, number: &str) -> bool;
     /// What the organisation's other flows are, as a go-to-flow block needs to know: whether this one exists,
     /// which way its calls go and whether a version of it is live. `None` for a flow the organisation does not
     /// have. A go-to-flow block naming one it does not have, or one that goes the other way, is refused at
@@ -520,6 +527,7 @@ pub struct StaticDirectory {
     reject_anonymous: BTreeSet<ExtensionId>,
     forwarding: BTreeMap<ExtensionId, Forwarding>,
     forwarding_trunks: Vec<TrunkId>,
+    trunk_numbers: BTreeMap<TrunkId, OwnedNumbers>,
     flows: BTreeMap<FlowId, FlowListing>,
 }
 
@@ -783,6 +791,12 @@ impl StaticDirectory {
         self
     }
 
+    /// Assign numbers to a trunk: the ones it is delivered and presents.
+    pub fn with_trunk_numbers(mut self, trunk: impl Into<TrunkId>, numbers: OwnedNumbers) -> Self {
+        self.trunk_numbers.insert(trunk.into(), numbers);
+        self
+    }
+
     /// Add one of the organisation's flows, which a go-to-flow block may hand a call to.
     pub fn with_flow(
         mut self,
@@ -957,6 +971,13 @@ impl Directory for StaticDirectory {
 
     fn forwarding_trunks(&self) -> &[TrunkId] {
         &self.forwarding_trunks
+    }
+
+    fn trunk_owns_number(&self, trunk: &TrunkId, number: &str) -> bool {
+        self.trunk_numbers
+            .get(trunk)
+            .and_then(|numbers| numbers.owns(number))
+            .unwrap_or(false)
     }
 
     fn flow(&self, flow: &FlowId) -> Option<FlowListing> {

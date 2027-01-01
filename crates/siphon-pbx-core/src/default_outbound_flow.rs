@@ -10,6 +10,13 @@
 //! (`DialOut::every_outbound_trunk`), so a provisioning system that replaces a trunk does not have to touch
 //! the flow, and the flow never names a trunk that has gone.
 //!
+//! **Which trunk first, and which number.** By default the trunks are tried in name order and the carrier is sent
+//! the trunk's own number. `"trunks": "inbound_first"` tries the trunk the call came in on first (a voice bot's
+//! transfer of a call that arrived over a second carrier leaves over that carrier), and
+//! `"caller_id": {"from": "called_number"}` presents the organisation's number the caller dialled, when it is
+//! assigned to the trunk the call leaves through and the trunk's own number otherwise. A call with no inbound
+//! leg, a phone's or one placed through the API, keeps name order and presents the trunk's own number.
+//!
 //! **It never replaces the organisation's own choice.** An organisation that already has a default
 //! outbound flow keeps it: the request answers [`Error::FlowExists`] with that flow's id, the same answer a
 //! retry gets, so a provisioning system can call it on every run.
@@ -36,13 +43,28 @@ pub const FLOW_NAME: &str = "Calls going out";
 /// How long the far end rings before the dial out gives up.
 const RING_SECS: u16 = 30;
 
-/// What the request may choose about the flow: the form the carrier is sent the number in, and the caller
-/// id it is sent. Both default to what most carriers take, E.164 and the trunk's own identity.
+/// Which trunk the flow tries first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrunkOrder {
+    /// Every trunk that carries calls out, in name order.
+    #[default]
+    NameOrder,
+    /// The trunk the call came in on, when it carries calls out, then the rest in name order.
+    InboundFirst,
+}
+
+/// What the request may choose about the flow: the form the carrier is sent the number in, the caller
+/// id it is sent and which trunk is tried first. They default to what most carriers take, E.164, the trunk's
+/// own identity and name order.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DefaultOutboundFlow {
     #[serde(default = "e164")]
     pub number: NumberForm,
+    /// `"name_order"` (the default) or `"inbound_first"`.
+    #[serde(default)]
+    pub trunks: TrunkOrder,
     #[serde(default = "trunk_identity")]
     pub caller_id: CallerId,
     /// A pool of bots. The flow has no bot block to put one in, so a request that sets it is refused naming
@@ -59,6 +81,7 @@ impl Default for DefaultOutboundFlow {
     fn default() -> Self {
         Self {
             number: e164(),
+            trunks: TrunkOrder::NameOrder,
             caller_id: trunk_identity(),
             pool: None,
             listen: None,
@@ -96,6 +119,7 @@ pub fn build(choice: &DefaultOutboundFlow) -> Flow {
                 block: Block::DialOut(DialOut {
                     trunks: Vec::new(),
                     every_outbound_trunk: true,
+                    inbound_trunk_first: choice.trunks == TrunkOrder::InboundFirst,
                     whatsapp: None,
                     to: None,
                     number: choice.number.clone(),

@@ -17,6 +17,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   `{"state": "registered" | "registering" | "refused" | "not_registering", "code", "at"}`, aggregated over the
   running nodes (one node holding it outweighs another that was refused), so a wrong carrier password shows up as
   `refused` with the carrier's code. No migration.
+- **A dial out can try the trunk the call came in on first, and present the number the caller dialled.** On the
+  Dial out block, `inbound_trunk_first: true` tries that trunk first and then the others in the order they were
+  tried before, and the caller ID `{"from": "called_number"}` presents the organisation's number that was dialled
+  when it is assigned to the trunk the leg leaves through, the trunk's own number otherwise. A call with no inbound
+  trunk (a phone's, or one placed through the API) and a flow that sets neither behave exactly as before. A voice
+  bot's transfer to a number goes through the outbound flow, so it gets both. `POST
+  /operator/organisations/{organisation}/default-outbound-flow` takes them as `"trunks": "inbound_first"` and
+  `"caller_id": {"from": "called_number"}`; the flow editor, the flow schema and the simulator request (`inbound`) carry
+  them. A divert refuses the new caller ID, and so does a dial out to WhatsApp either setting. No migration.
 - **A voice bot can answer the prepare step with a number, and the flow dials it.** `{"dial": "+15550142"}` in the
   ready post leaves a Prepare bot block by its new optional port `dial`, or by `dial_record` when the bot also sends
   `"record": true` (by `dial` when only that is connected). The number is in the variable `prepared.number`, and a

@@ -7,7 +7,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { type Block, PREPARED_NUMBER } from "../flow/model";
+import { type Block, CALLER_ID_LABELS, DIVERT_CALLER_IDS, PREPARED_NUMBER } from "../flow/model";
 import type { Trunk } from "../api/types";
 import type { Directory } from "../directory";
 import { BlockForm } from "./BlockForm";
@@ -88,5 +88,44 @@ describe("a Dial out block", () => {
     expect(form(callingTheBotsNumber)).toContain('<option value="prepared" selected="">');
     const onWhatsApp = { ...callingTheBotsNumber, whatsapp: { business_number: "+442079460120" } } as Block;
     expect(form(onWhatsApp)).toContain('<option value="prepared" selected="">');
+  });
+
+  it("says on the canvas when it tries the inbound trunk first and when it shows the number that was dialled", () => {
+    const both = {
+      ...dialOut([], true),
+      inbound_trunk_first: true,
+      caller_id: { from: "called_number" },
+    } as Block;
+    expect(blockParams(both, directory)).toEqual(["the inbound trunk first", "shows the number dialled", "30 s"]);
+    // The control: without either setting the block says only how long it rings.
+    expect(blockParams(dialOut([], true), directory)).toEqual(["30 s"]);
+  });
+
+  it("offers the inbound trunk setting, on when the block has it and off when it has not, but not to WhatsApp", () => {
+    const form = (block: Block) =>
+      renderToStaticMarkup(
+        createElement(BlockForm, {
+          node: { id: "out", position: { x: 0, y: 0 }, block },
+          flow: { name: "Main line", nodes: [], edges: [] },
+          directory,
+          onChange: () => {},
+          onPick: () => {},
+        }),
+      );
+    const label = "Try the trunk the call came in on first";
+    expect(form(dialOut([], true))).toContain(label);
+    const checked = (block: Block) =>
+      new RegExp(`aria-checked="(true|false)" aria-label="${label}"`).exec(form(block))?.[1];
+    expect(checked(dialOut([], true))).toBe("false");
+    expect(checked({ ...dialOut([], true), inbound_trunk_first: true } as Block)).toBe("true");
+    const onWhatsApp = { ...dialOut([]), whatsapp: { business_number: "+442079460120" } } as Block;
+    expect(form(onWhatsApp)).not.toContain(label);
+  });
+
+  it("offers the number that was dialled as a caller ID to a dial out and never to a divert", () => {
+    expect(Object.keys(CALLER_ID_LABELS)).toContain("called_number");
+    expect(DIVERT_CALLER_IDS).not.toContain("called_number");
+    // Everything a divert offers is still a caller ID the labels know.
+    for (const from of DIVERT_CALLER_IDS) expect(CALLER_ID_LABELS[from]).toBeTruthy();
   });
 });

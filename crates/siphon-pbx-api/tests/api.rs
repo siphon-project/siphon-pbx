@@ -42325,13 +42325,13 @@ async fn the_default_outbound_flow_is_applied_once_with_flows_write_and_becomes_
         .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
     assert_eq!(error_code(&refused), "missing_scope");
-    // Nor is a body that asks for something the flow does not take, such as a trunk.
+    // Nor is a body that asks for something the flow does not take, such as a trunk of its own.
     let unknown = operator
         .as_a_program(
             "POST",
             &path,
             &flows_writer,
-            Some(json!({ "trunks": ["carrier"] })),
+            Some(json!({ "trunk": "carrier" })),
         )
         .await;
     assert_eq!(
@@ -42388,6 +42388,64 @@ async fn the_default_outbound_flow_is_applied_once_with_flows_write_and_becomes_
             .as_array()
             .map(Vec::len),
         Some(1)
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_default_outbound_flow_can_try_the_inbound_trunk_first_and_present_the_called_number() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (flows_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    let path = default_outbound_flow_path(&id);
+
+    // A trunk order that is no order, and a caller ID that writes what the call decides, are refused and make
+    // nothing.
+    for wrong in [
+        json!({ "trunks": "loudest_first" }),
+        json!({ "caller_id": { "from": "called_number", "number": "+15550100" } }),
+    ] {
+        let refused = operator
+            .as_a_program("POST", &path, &flows_writer, Some(wrong.clone()))
+            .await;
+        assert!(
+            refused.status == StatusCode::UNPROCESSABLE_ENTITY
+                || refused.status == StatusCode::BAD_REQUEST,
+            "{wrong}: {} {}",
+            refused.status,
+            refused.body
+        );
+    }
+    assert_eq!(office.get("/api/v1/flows").await.body, json!([]));
+
+    // The control: the request in the shape the documentation gives is made, and the flow's one dial out says
+    // what was asked for.
+    let created = operator
+        .as_a_program(
+            "POST",
+            &path,
+            &flows_writer,
+            Some(json!({
+                "trunks": "inbound_first",
+                "caller_id": { "from": "called_number" },
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let flow = created.body["flow_id"]
+        .as_str()
+        .expect("flow id")
+        .to_owned();
+    let dial_out = block_of(&mut office, &flow, 1, "dial_out")
+        .await
+        .expect("a dial out");
+    assert_eq!(dial_out["inbound_trunk_first"], true, "{dial_out}");
+    assert_eq!(dial_out["every_outbound_trunk"], true, "{dial_out}");
+    assert_eq!(
+        dial_out["caller_id"],
+        json!({ "from": "called_number" }),
+        "{dial_out}"
     );
     test.finish().await.expect("cleanup");
 }

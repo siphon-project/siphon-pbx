@@ -1539,6 +1539,11 @@ pub(crate) async fn run_flow(
         caller_withheld: handover.call.caller_withheld,
         caller_name: handover.call.caller_name.clone(),
         dialled_number: number.clone(),
+        inbound: trunk_limits::inbound_leg(
+            &inbound_trunk,
+            routed.as_deref(),
+            handover.call.dialled_number.as_deref(),
+        ),
     };
     // What a voice bot set to be told whose call this is may be told about it, read from the INVITE now and
     // kept for a voice block that may never come. Nothing is looked up for it until one does.
@@ -4599,6 +4604,7 @@ impl Calling<'_> {
             flow.directory.as_ref(),
             number,
             survivor,
+            self.inbound_leg().as_ref(),
             now,
         )
         .await
@@ -4653,7 +4659,7 @@ impl Calling<'_> {
                         self.caller_origin,
                         &number_out,
                         route,
-                        &caller_id,
+                        &caller_id.on_trunk(trunk),
                         survivor,
                         local_domain.as_deref(),
                     ) {
@@ -6660,7 +6666,7 @@ impl Calling<'_> {
                             self.caller_origin,
                             &number,
                             route,
-                            &caller_id,
+                            &caller_id.on_trunk(trunk),
                             &self.caller_number,
                             local_domain.as_deref(),
                         ) {
@@ -7000,7 +7006,7 @@ impl Calling<'_> {
                                     self.caller_origin,
                                     &number,
                                     route,
-                                    &caller_id,
+                                    &caller_id.on_trunk(trunk),
                                     &self.caller_number,
                                     local_domain.as_deref(),
                                 ) {
@@ -8216,6 +8222,7 @@ impl Calling<'_> {
                 tenant,
                 number,
                 &self.caller_number,
+                self.inbound_leg().as_ref(),
                 crate::bot_transfer::Emergency::Refuse,
                 services.clock.now(),
             )
@@ -8238,6 +8245,7 @@ impl Calling<'_> {
             tenant,
             number,
             &self.caller_number,
+            self.inbound_leg().as_ref(),
             crate::bot_transfer::Emergency::Refuse,
             services.clock.now(),
         )
@@ -9181,7 +9189,7 @@ impl Calling<'_> {
                         self.caller_origin,
                         number,
                         route,
-                        caller_id,
+                        &caller_id.on_trunk(trunk),
                         &self.caller_number,
                         domain,
                     ) {
@@ -10197,6 +10205,7 @@ impl Calling<'_> {
                     tenant,
                     &number,
                     &self.caller_number,
+                    self.inbound_leg().as_ref(),
                     crate::bot_transfer::Emergency::LeaveToTheFlow,
                     services.clock.now(),
                 )
@@ -10394,6 +10403,7 @@ impl Calling<'_> {
             tenant,
             &number,
             "",
+            None,
             crate::bot_transfer::Emergency::Refuse,
             services.clock.now(),
         )
@@ -11674,7 +11684,9 @@ fn presented_number<'a>(
     trunk_number: Option<&'a str>,
 ) -> Option<&'a str> {
     match caller_id {
-        CallerId::Trunk => trunk_number,
+        // A called-number policy reaches here already decided for this trunk (`CallerId::on_trunk`): one still
+        // undecided is a leg no flow placed for a called number, which presents what the trunk does.
+        CallerId::Trunk | CallerId::CalledNumber { .. } => trunk_number,
         CallerId::Withheld => None,
         CallerId::Fixed { number } => Some(number),
         CallerId::Caller if !caller_number.is_empty() => Some(caller_number),
@@ -11710,7 +11722,10 @@ fn caller_id_headers(caller_id: &CallerId) -> Vec<(String, String)> {
         // control plane's typed `privacy`, whose `restricted` anonymises `From` as well — which would
         // take the trunk's identity off the one header the carrier looks its account up in.
         CallerId::Withheld => vec![("Privacy".to_owned(), "id".to_owned())],
-        CallerId::Trunk | CallerId::Fixed { .. } | CallerId::Caller => Vec::new(),
+        CallerId::Trunk
+        | CallerId::Fixed { .. }
+        | CallerId::Caller
+        | CallerId::CalledNumber { .. } => Vec::new(),
     }
 }
 
@@ -11948,6 +11963,7 @@ pub(crate) mod tests {
     use super::*;
 
     mod call_events;
+    mod inbound_trunk;
     mod listener_join;
     mod prepared_dial;
 
@@ -14894,6 +14910,12 @@ pub(crate) mod tests {
         /// The organisation's published outbound flow, which is what routes a transfer to a number
         /// outside it. `None` is an organisation that publishes none.
         outbound_flow: Option<Flow>,
+        /// The directory the outbound flow is run against, where a test needs trunks and the numbers they hold.
+        /// `None` is the fixture's own.
+        outbound_directory: Option<StaticDirectory>,
+        /// The directory a call that rings in runs against, where a test needs trunks and the numbers they hold.
+        /// `None` is the fixture's own.
+        call_directory: Option<StaticDirectory>,
         /// The organisation's live flows a go-to-flow block can hand a call to: id, live version, document.
         /// The lookup answers for these ids and for no others, and only for the fixture's organisation, as the
         /// store does.
@@ -14992,6 +15014,8 @@ pub(crate) mod tests {
                 caller_extension: None,
                 voice_bots: Vec::new(),
                 outbound_flow: None,
+                outbound_directory: None,
+                call_directory: None,
                 live_flows: Vec::new(),
                 live_flow_fails: false,
                 ims: None,
@@ -15118,12 +15142,10 @@ pub(crate) mod tests {
 
         /// The directory the call runs against: the fixture's, with this organisation's Teams lines.
         fn directory(&self) -> StaticDirectory {
-            let directory = self
-                .teams_lines
-                .iter()
-                .fold(directory(), |directory, (extension, _)| {
-                    directory.with_teams_line(*extension)
-                });
+            let directory = self.teams_lines.iter().fold(
+                self.call_directory.clone().unwrap_or_else(directory),
+                |directory, (extension, _)| directory.with_teams_line(*extension),
+            );
             let directory = self
                 .app_lines
                 .iter()
@@ -15202,6 +15224,18 @@ pub(crate) mod tests {
         /// routes a transfer to a number outside it.
         fn placing_calls_out_through(mut self, flow: Flow) -> Self {
             self.outbound_flow = Some(flow);
+            self
+        }
+
+        /// The call itself runs against `directory`, which names the organisation's trunks.
+        fn with_call_directory(mut self, directory: StaticDirectory) -> Self {
+            self.call_directory = Some(directory);
+            self
+        }
+
+        /// The outbound flow is run against `directory`, which names the organisation's trunks.
+        fn with_outbound_directory(mut self, directory: StaticDirectory) -> Self {
+            self.outbound_directory = Some(directory);
             self
         }
 
@@ -15365,7 +15399,9 @@ pub(crate) mod tests {
                         flow_id: FlowId::new(FLOW),
                         version: 3,
                         flow: Arc::new(flow),
-                        directory: Arc::new(directory()),
+                        directory: Arc::new(
+                            self.outbound_directory.clone().unwrap_or_else(directory),
+                        ),
                     }))
             })
         }
@@ -16203,6 +16239,7 @@ pub(crate) mod tests {
                     Block::DialOut(DialOut {
                         trunks: vec![TrunkId::from("carrier")],
                         every_outbound_trunk: false,
+                        inbound_trunk_first: false,
                         whatsapp: None,
                         to: None,
                         number,
@@ -16236,6 +16273,7 @@ pub(crate) mod tests {
                     Block::DialOut(DialOut {
                         trunks: vec![TrunkId::from("carrier")],
                         every_outbound_trunk: false,
+                        inbound_trunk_first: false,
                         whatsapp: None,
                         to: None,
                         number: NumberForm::AsDialled,
@@ -26697,6 +26735,7 @@ pub(crate) mod tests {
                     Block::DialOut(DialOut {
                         trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
                         every_outbound_trunk: false,
+                        inbound_trunk_first: false,
                         whatsapp: None,
                         to: None,
                         number: NumberForm::AsDialled,
@@ -38964,6 +39003,7 @@ pub(crate) mod tests {
                     Block::DialOut(DialOut {
                         trunks: Vec::new(),
                         every_outbound_trunk: false,
+                        inbound_trunk_first: false,
                         whatsapp: Some(siphon_pbx_flow::model::DialOutWhatsApp {
                             business_number: WHATSAPP_BUSINESS.to_owned(),
                         }),
