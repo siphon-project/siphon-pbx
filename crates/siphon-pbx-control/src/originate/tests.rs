@@ -997,6 +997,9 @@ impl CallControl for FakeControl {
     fn reject_refer(&self, _code: u16, _reason: &'static str) -> VerbFuture<'_> {
         self.other("reject_refer")
     }
+    fn unbridge(&self) -> VerbFuture<'_> {
+        self.other("unbridge")
+    }
     fn refer(&self, to: String) -> VerbFuture<'_> {
         self.did(Verb::Refer(to));
         let answer = {

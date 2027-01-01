@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  The destination of a voice bot's warm transfer that presses transfer while the bot is still asking its
+  question, so before the caller is joined: its REFER is answered at once with a status and phrase of the PBX's
+  own, which is what separates the PBX's answer from siphon-sip's decision deadline (a bare `603 Decline` three
+  seconds on, which this scenario would not match). Then it hangs the consult up, a destination that did not take
+  the call, and the caller goes back to the bot.
+
+    recv INVITE -> 180 -> 200 -> ACK -> send REFER -> recv 603 "Consult In Progress" -> send BYE -> recv 200
+-->
+<scenario name="A warm transfer's destination that presses transfer before the join">
+
+  <recv request="INVITE" timeout="90000">
+    <action>
+      <!-- The dialog's three URIs, for the in-dialog requests below. No capture groups: SIPp treats a variable
+           referenced once as fatal, so each pattern matches exactly what it wants. -->
+      <ereg regexp="sip:[^&gt;]*" search_in="hdr" header="Contact:"
+            check_it="true" assign_to="remote_target" />
+      <ereg regexp="(.*)" search_in="hdr" header="From:" check_it="true" assign_to="caller" />
+      <ereg regexp="sip:[^&gt;;]*" search_in="hdr" header="To:"
+            check_it="true" assign_to="local_uri" />
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="consult_offer" />
+      <log message="consulted, offered early: [$consult_offer], remote target [$remote_target]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 180 Ringing
+[last_Via:]
+[last_From:]
+[last_To:];tag=desk[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Content-Length: 0
+
+]]>
+  </send>
+
+  <pause milliseconds="500" />
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=desk[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e-phone
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=desk 4361 4361 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0 101
+a=rtpmap:0 PCMU/8000
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <pause milliseconds="500" />
+
+  <send retrans="500">
+    <![CDATA[
+
+REFER [$remote_target] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: <[$local_uri]>;tag=desk[call_number]
+To: [$caller]
+[last_Call-ID:]
+CSeq: 2 REFER
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Refer-To: <sip:5199@office.test>
+Referred-By: <[$local_uri]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e-phone
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- Inside the decision deadline (three seconds), with the PBX's own phrase. -->
+  <recv response="603" timeout="2500">
+    <action>
+      <ereg regexp="Consult In Progress" search_in="msg" check_it="true" assign_to="refused" />
+      <log message="the transfer was refused: [$refused]" />
+    </action>
+  </recv>
+
+  <send retrans="500">
+    <![CDATA[
+
+BYE [$remote_target] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: <[$local_uri]>;tag=desk[call_number]
+To: [$caller]
+[last_Call-ID:]
+CSeq: 3 BYE
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="200" timeout="10000" />
+
+</scenario>

@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A registered desk phone rung, with a delayed offer, for a caller that still relays to another party since
+  an earlier bridge, and bridged onto it: the target of the transfer a warm transfer's consult phone asks for.
+
+    recv INVITE (no SDP) -> 180 -> (pause) -> 200 (our offer) -> recv ACK (the engine's answer)
+         -> [recv re-INVITE (the bridge onto the caller's media) -> 200 (our answer) -> recv ACK]
+         -> recv BYE -> 200
+
+  The other ladder of `phone_answers_bridged_uas.xml`, and a file of its own for the same reason that one is.
+  An early offer is made from the caller's own media session, which this caller no longer has, and siphon-sip
+  refuses it (`caller_relaying`); so the INVITE carries no SDP at all, which is asserted, and this phone makes
+  the offer in its 200 (RFC 3261 section 13.2.1). The ACK must carry the answer, which is asserted too: an ACK
+  without one leaves the phone's offer unanswered.
+
+  The bridge may then re-INVITE this phone onto the caller's media: plain RTP, as a phone on UDP is given
+  (SDES goes to TLS phones only), observed as `RTP/AVP 0 101`. It is answered with the first payload type it
+  offers and waited past; whether it comes is siphon-sip's to decide, and the audio the caller sends reaching
+  this leg is asserted by the test from the engine's own counters.
+
+  SRTP as `phone_answers_bridged_uas.xml` has it (the phone profile keys an SDES leg); the key is RFC 4568's
+  own example. No media is sent: SIPp cannot encrypt.
+-->
+<scenario name="A registered phone rung late for a relaying caller, bridged onto it">
+
+  <recv request="INVITE" timeout="60000">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it_inverse="true" assign_to="early_offer" />
+      <log message="the INVITE carried an offer of its own: [$early_offer]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 180 Ringing
+[last_Via:]
+[last_From:]
+[last_To:];tag=phone[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Content-Length: 0
+
+]]>
+  </send>
+
+  <pause milliseconds="1000" />
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=phone[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e-phone
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=phone 4371 4371 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/SAVP 0 101
+a=rtpmap:0 PCMU/8000
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:PS1uQCVeeCFCanVmcjpPywjNWhcYD0mXXtxaVBR/
+a=sendrecv
+]]>
+  </send>
+
+  <!-- The offer was this phone's, so the ACK carries the answer. -->
+  <recv request="ACK" timeout="20000">
+    <action>
+      <ereg regexp="m=audio [0-9]+ RTP/SAVP" search_in="body" check_it="true" assign_to="answer_on_ack" />
+      <log message="answered on the ACK: [$answer_on_ack]" />
+    </action>
+  </recv>
+
+  <label id="wait-for-the-release" />
+  <recv request="INVITE" optional="true" next="re-offer">
+    <action>
+      <ereg regexp="m=audio [0-9]+ RTP/AVP ([0-9]+)" search_in="body"
+            check_it="true" assign_to="reoffer,payload_type" />
+      <log message="re-offered the caller's media, [$reoffer], first payload type [$payload_type]" />
+    </action>
+  </recv>
+  <recv request="BYE" timeout="30000" next="released" />
+
+  <label id="re-offer" />
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e-phone
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=phone 4371 4372 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP [$payload_type]
+]]>
+  </send>
+  <recv request="ACK" timeout="20000" next="wait-for-the-release" />
+
+  <label id="released" />
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

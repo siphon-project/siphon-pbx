@@ -37,6 +37,13 @@ pub enum ConsultInput {
     BotEnded { reason: String },
     /// The consult's leg is over, with siphon-sip's reason and, for one never answered, its final response.
     Ended { reason: String, code: Option<u16> },
+    /// The destination's phone pressed transfer. Not a verdict on the consult: the caller's actor answers it from
+    /// what it holds, with the consult's own control handle, because it is the consult's call that holds the
+    /// REFER and that is where siphon-sip waits for the answer.
+    TransferRequested(crate::transfer::Requested),
+    /// The transfer the caller's actor accepted for that phone and is carrying out ran past siphon-sip's deadline
+    /// for it, which has told the phone it failed.
+    TransferTimedOut,
 }
 
 /// What the consult's bot is told to do, in words. One definition, in the session module beside the brief.
@@ -56,7 +63,10 @@ pub fn verdict_of(input: &ConsultInput, answered: bool) -> Option<(TransferVerdi
         }
     };
     match input {
-        ConsultInput::Answered | ConsultInput::Accepted => None,
+        ConsultInput::Answered
+        | ConsultInput::Accepted
+        | ConsultInput::TransferRequested(_)
+        | ConsultInput::TransferTimedOut => None,
         ConsultInput::Declined { reason } => Some((
             TransferVerdict::Declined,
             format!("the destination will not take the call{}", said(reason)),
@@ -113,6 +123,10 @@ pub async fn pump(
             heard = events.recv() => match heard {
                 Some(Heard::Input(CallInput::RingAnswered)) => ConsultInput::Answered,
                 Some(Heard::Input(CallInput::VoiceBotGone { reason })) => ConsultInput::BotEnded { reason },
+                Some(Heard::Input(CallInput::TransferRequested(requested))) => {
+                    ConsultInput::TransferRequested(requested)
+                }
+                Some(Heard::Input(CallInput::ReferTimedOut)) => ConsultInput::TransferTimedOut,
                 Some(Heard::Input(_)) => continue,
                 Some(Heard::Ended { reason, code, .. }) => ConsultInput::Ended { reason, code },
                 // A consult is not handed back across a reconnect: a caller on hold for one would wait out the
@@ -229,6 +243,40 @@ mod tests {
             .map(|(_, reason)| reason),
             Some("the destination will not take the call: in a meeting".to_owned())
         );
+    }
+
+    /// A REFER on the consult's leg reaches the caller's mailbox, and the pump goes on after it. The positive
+    /// control is the input beside it that the pump still drops.
+    #[tokio::test]
+    async fn the_pump_carries_a_transfer_request_and_still_drops_what_is_not_the_consults() {
+        let (heard, events) = mpsc::channel(8);
+        let (_said, reports) = mpsc::channel(8);
+        let (inputs, mut mailbox) = mpsc::channel(8);
+        tokio::spawn(pump(events, reports, inputs));
+        let requested = crate::transfer::Requested {
+            refer_to: "sip:203@office.test".to_owned(),
+            attended: false,
+            from_tag: Some("phone-tag".to_owned()),
+            leg: crate::transfer::ReferrerLeg::Dialled,
+            dialog: Some("consult-leg@example.invalid".to_owned()),
+        };
+        heard
+            .send(Heard::Input(CallInput::PlaybackFinished))
+            .await
+            .expect("send");
+        heard
+            .send(Heard::Input(CallInput::TransferRequested(
+                requested.clone(),
+            )))
+            .await
+            .expect("send");
+        assert_eq!(
+            mailbox.recv().await,
+            Some(CallInput::Consult(ConsultInput::TransferRequested(
+                requested
+            )))
+        );
+        assert_eq!(verdict_of(&ConsultInput::Answered, true), None);
     }
 
     #[tokio::test]

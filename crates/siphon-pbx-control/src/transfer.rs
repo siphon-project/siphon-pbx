@@ -247,6 +247,11 @@ pub enum Refusal {
     /// the extension exists and the organisation does place calls, and in a minute the phone may be on
     /// again. Telling a phone `603` here would say "nobody anywhere will ever accept this".
     NotPlaced { asked: Asked },
+    /// The REFER came from the phone of a voice bot's warm transfer consult while the bot was still talking
+    /// to the person: the caller is not joined yet, so there is no call to transfer. Pressing transfer in the
+    /// middle of the bot's question is not an answer to it. Answered at once, within siphon-sip's decision
+    /// deadline, with a phrase of its own rather than that deadline's bare `603 Decline`.
+    ConsultInProgress,
 }
 
 /// The final response a refusal is answered with, and the reason phrase that goes beside it.
@@ -273,6 +278,8 @@ impl Refusal {
             // RFC 3261 §21.4.19: the target is not available *now*. The one refusal here a retry can
             // get past, so it is the one that is not a 6xx.
             Self::NotPlaced { .. } => 480,
+            // Nobody will carry this out on this call, however often it is asked: not a retryable status.
+            Self::ConsultInProgress => 603,
         }
     }
 
@@ -286,6 +293,7 @@ impl Refusal {
             // as well against a release that answers nothing at all.
             Self::Unserved { .. } => "Transfer Not Available",
             Self::NotPlaced { .. } => "Transfer Target Unavailable",
+            Self::ConsultInProgress => "Consult In Progress",
         }
     }
 
@@ -321,6 +329,10 @@ impl Refusal {
             } => {
                 "the transfer was asked for on a Microsoft Teams leg, and a transfer through Teams is not \
                  carried out by this release"
+            }
+            Self::ConsultInProgress => {
+                "the phone asked to transfer while the voice bot that placed the consult was still \
+                 talking to the person, so the caller is not joined and there is no call to transfer"
             }
             Self::NotPlaced {
                 asked: Asked::ToExtension(_),
@@ -852,5 +864,20 @@ mod tests {
         assert_eq!(refusals[0].code(), 400);
         assert_eq!(refusals[1].code(), 403);
         assert_eq!(refusals[3].code(), 603);
+    }
+
+    /// A REFER from a consult whose caller is not joined is answered with a phrase of its own: neither the bare
+    /// `Decline` of siphon-sip's deadline nor the phrase of the refusal an attended transfer gets.
+    #[test]
+    fn a_refer_while_the_consults_bot_is_talking_has_a_phrase_of_its_own() {
+        let talking = Refusal::ConsultInProgress;
+        let unserved = Refusal::Unserved {
+            asked: Asked::ToExtension(ExtensionId::from("203")),
+            gap: Unserved::AttendedTransfer,
+        };
+        assert_eq!(talking.code(), 603);
+        assert!(!talking.why().is_empty());
+        assert_ne!(talking.reason(), "Decline");
+        assert_ne!(talking.reason(), unserved.reason());
     }
 }

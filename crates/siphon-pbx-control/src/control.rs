@@ -228,6 +228,18 @@ pub enum WhenAnswered {
     /// silence for the rest of the wait once the ring is over. `ringback: false` is what stops that, and
     /// only a bridging dial may name it at all.
     BridgeWithoutARingback,
+    /// The same bridge, with a ringback, for a caller whose media session **still relays to another party
+    /// since an earlier bridge**: the caller of a warm transfer, taken off the consult it was joined to so
+    /// that the consult phone's transfer can ring the target.
+    ///
+    /// Its own case because an early offer is made from the caller's own session, which such a caller no
+    /// longer has, and siphon-sip refuses it (`invalid_state`, `reason: "caller_relaying"`; siphon-sip 1.32.0
+    /// `docs/reference/control-plane.md`: "dial it with `offer: \"delayed\"`"). So a phone, and another
+    /// node, are offered late, which sets the phone's media up twice (see `phone_target` in `live.rs`) and is
+    /// the one way to ring them here. A Teams user and the Arnacon app cannot be rung without the caller's
+    /// media at all: they keep the early offer, siphon-sip refuses it, and the ring fails with that refusal
+    /// logged as such ([`VerbError::is_an_early_offer_refusal`]).
+    BridgeOntoARelayingCaller,
 }
 
 /// A verb's reply, once it arrives.
@@ -600,6 +612,9 @@ pub trait CallControl: Send + Sync + 'static {
     /// is gone. That is not an error to act on: the phone has its answer either way, and the one thing
     /// a late second answer must not do is put a second final response on a transaction that is over.
     fn reject_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_>;
+    /// Break this call's bridge to another call this application owns. Both legs stay answered and owned,
+    /// held; a later [`Self::bridge`] joins them again. Refused `invalid_state` when the call is not bridged.
+    fn unbridge(&self) -> VerbFuture<'_>;
     /// Send a REFER on the caller's own leg, asking the caller's side to place the call to `to` itself:
     /// a voice bot's transfer in `refer` mode.
     ///

@@ -599,6 +599,16 @@ impl CallControl for LiveCall {
         })
     }
 
+    fn unbridge(&self) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .unbridge(None)
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
     fn refer(&self, to: String) -> VerbFuture<'_> {
         Box::pin(async move { self.call.refer(&to).await.map_err(verb_error) })
     }
@@ -1472,6 +1482,9 @@ pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
                 }))
             }
         },
+        // A transfer this application accepted to carry out ran past its deadline: siphon-sip has told the phone
+        // it failed and refuses a later report.
+        SipEvent::TransferTimedOut => Some(CallInput::ReferTimedOut),
         // The tee's socket is open and the engine has settled the wire shape. Carried rather than
         // only logged because the shape is the one thing about a tee this side cannot work out: the
         // engine degrades `direction: both` to caller-only on a call with one party, and then forces
@@ -2179,7 +2192,7 @@ fn phone_target(
         target["from"] = serde_json::json!(caller.uri);
         target["from_display"] = serde_json::json!(caller.display);
     }
-    if when_answered != WhenAnswered::ConnectTheWaitingCaller {
+    if offers_early(when_answered) {
         target["offer"] = serde_json::json!("early");
     }
     target
@@ -2372,7 +2385,7 @@ fn node_target(
         target["from"] = serde_json::json!(caller.uri);
         target["from_display"] = serde_json::json!(caller.display);
     }
-    if when_answered != WhenAnswered::ConnectTheWaitingCaller {
+    if offers_early(when_answered) {
         target["offer"] = serde_json::json!("early");
     }
     target
@@ -2531,7 +2544,21 @@ fn apply_when_answered(arguments: &mut serde_json::Value, when_answered: WhenAns
             arguments["on_answer"] = serde_json::json!("bridge");
             arguments["ringback"] = serde_json::json!(false);
         }
+        WhenAnswered::BridgeOntoARelayingCaller => {
+            arguments["on_answer"] = serde_json::json!("bridge");
+            arguments["ringback"] = serde_json::json!(true);
+        }
     }
+}
+
+/// Whether a phone's or another node's leg of this dial is offered early: on a bridging dial, unless the
+/// caller still relays to another party since an earlier bridge, whose session siphon-sip cannot make an
+/// early offer from (see [`WhenAnswered::BridgeOntoARelayingCaller`]).
+fn offers_early(when_answered: WhenAnswered) -> bool {
+    matches!(
+        when_answered,
+        WhenAnswered::BridgeOntoTheCallersAnchor | WhenAnswered::BridgeWithoutARingback
+    )
 }
 
 /// Headers as the control plane takes them: an object of strings.
@@ -6070,6 +6097,42 @@ mod tests {
             "198.51.100.2".parse().expect("address"),
             "v1;signed".to_owned(),
         ))
+    }
+
+    /// A caller that still relays to another party since an earlier bridge (the caller of a warm transfer,
+    /// taken off its consult) cannot be the source of an early offer, which siphon-sip refuses
+    /// (`caller_relaying`): the phone and the other node are offered late, on the same ringing bridge. The
+    /// same targets on an ordinary bridging dial are the control: offered early.
+    #[test]
+    fn a_relaying_caller_offers_its_phones_late_where_an_anchored_one_offers_them_early() {
+        let offers = |when_answered| {
+            let arguments = ring_arguments(
+                &[aor("sip:213@office.test"), a_phone_on_another_node()],
+                20_000,
+                &[],
+                None,
+                when_answered,
+                CallerOrigin::Elsewhere,
+                false,
+            );
+            assert_eq!(arguments["on_answer"], "bridge");
+            assert_eq!(arguments["ringback"], true);
+            arguments["targets"]
+                .as_array()
+                .expect("targets")
+                .iter()
+                .map(|target| target.get("offer").cloned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            offers(WhenAnswered::BridgeOntoARelayingCaller),
+            vec![None, None]
+        );
+        let early = Some(serde_json::json!("early"));
+        assert_eq!(
+            offers(WhenAnswered::BridgeOntoTheCallersAnchor),
+            vec![early.clone(), early]
+        );
     }
 
     /// A ring group with a phone here and a phone on another node is one parallel dial: the local phone as

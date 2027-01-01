@@ -12795,6 +12795,110 @@ jq -e '.outcome.node == "done"
     and .consult == {answered: false, accepted: false}))' <<<"$record" >/dev/null ||
   fail "the call whose warm transfer nobody answered was kept as $record"
 bot_transfers_audited "$call_id" '[["transfer.no_answer", "support (warm)"]]'
+
+# ── 3b. The destination's phone presses transfer. A REFER on the consult's call is siphon-sip's to hold until a
+# controller answers it, and a PBX that said nothing left the phone waiting out the three-second deadline and then
+# a bare `603 Decline`. Three cases: the bot is still asking (refused at once, with the PBX's own phrase), the
+# caller is joined and the target answers (carried out: 202, NOTIFY 100, NOTIFY 200, the caller on the target, the
+# consult hung up after the report), and the caller is joined and the target is busy (NOTIFY 486, the caller back
+# with the phone).
+cp "$here/phone_refers_before_join_uas.xml" "$work/scenarios/phone_refers_before_join_uas.xml"
+cp "$here/phone_busy_uas.xml" "$work/scenarios/phone_busy_uas.xml"
+cp "$here/phone_answers_bridged_uas.xml" "$work/scenarios/phone_answers_bridged_uas.xml"
+cp "$here/invite_transferred_twice_uac.xml" "$work/scenarios/invite_transferred_twice_uac.xml"
+bot_refer_to="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
+[ -n "$bot_refer_to" ] || fail "no numeric extension to derive the consult phone's transfer target from"
+api_call POST /extensions "$(jq -cn --arg number "$bot_refer_to" \
+  '{number: $number, name: "Transfer target", voicemail: false}')" >/dev/null
+bot_refer_to_password="$(api_call POST "/extensions/$bot_refer_to/credential" | jq -r .password)"
+register_phone office.test "$bot_refer_to" "$bot_refer_to_password" 30s 5142 || {
+  tail -n 40 "$work/sipp-register-$bot_refer_to-5142.log" >&2
+  fail "the consult phone's transfer target did not register"
+}
+refused_lines_before="$(logged siphon-pbx "the phone of a warm transfer's consult asked to transfer and it was declined")"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_refers_before_join_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 150s)"
+start_warm_bot silent 3
+call_id="e2e-bot-warm-refer-before-join-$run@example.invalid"
+transfer_bot_call invite_voice_bot_long_uac.xml 5141 6244 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a warm transfer whose destination pressed transfer before the join did not go back to the caller's bot"
+}
+phone_passed "$phone_container" "the destination that pressed transfer while the bot was still asking, and was refused with the consult's own phrase"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+seen="$(warm_bot_saw "$call_id")"
+jq -e '[.[] | select(.reattached == true)] | length == 1' <<<"$seen" >/dev/null ||
+  fail "the caller was not given back to the bot after the destination hung up: $seen"
+[ "$(logged siphon-pbx "the phone of a warm transfer's consult asked to transfer and it was declined")" -gt \
+  "$refused_lines_before" ] || fail "the PBX did not log declining the consult phone's transfer before the join"
+
+# The joined cases: the consult phone (5140) transfers the caller to `bot_refer_to` (5142), which answers or is busy.
+# refer_after_join <label> <consult phone's scenario> <target's scenario> <the final sipfrag it expects>
+refer_after_join() {
+  local label="$1" consult_scenario="$2" target_scenario="$3" sipfrag="$4"
+  sed -e "s#REFER_TARGET#$bot_refer_to#" -e "s#EXPECTED_SIPFRAG#$sipfrag#" \
+    "$here/$consult_scenario" >"$work/scenarios/$consult_scenario"
+  # Its own copy: a scenario this step rings with is not there unless a step copies it, and one that is
+  # missing makes the target's SIPp exit at once, which reads as a target that never answered.
+  cp "$here/$target_scenario" "$work/scenarios/$target_scenario"
+  phone_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/$consult_scenario" \
+    -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+    -m 1 -timeout 150s)"
+  target_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/$target_scenario" \
+    -i "$stack_address" -p 5142 -mi "$stack_address" -mp 6252 \
+    -m 1 -timeout 150s)"
+  start_warm_bot accept 2
+  call_id="e2e-bot-warm-refer-$label-$run@example.invalid"
+  engine_lines_before="$(engine_log | wc -l)"
+  transfer_bot_call invite_transferred_twice_uac.xml 5141 6244 "$call_id" || {
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+    docker logs "$target_container" 2>&1 | tail -n 40 >&2
+    docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+    docker rm --force "$phone_container" "$target_container" >/dev/null 2>&1 || true
+    fail "a joined warm transfer's destination that pressed transfer ($label) did not leave the caller where it should be"
+  }
+  # The target first: when the transfer does not land, its own SIPp screen says why, and the consult phone's
+  # failure (a BYE or a re-INVITE where it waits for the report) only says that it did not.
+  phone_passed "$target_container" "the extension the consult phone transferred the caller to ($label)"
+  phone_passed "$phone_container" "the joined destination that pressed transfer ($label): 202, the sipfrag NOTIFYs, then its leg's own end"
+  docker rm --force "$phone_container" "$target_container" >/dev/null 2>&1 || true
+  warm_bot_saw "$call_id" >/dev/null
+}
+
+refused_lines_before="$(logged siphon-pbx "the phone of a warm transfer's consult asked to transfer and it was declined")"
+refer_after_join carried phone_refers_after_join_uas.xml phone_answers_late_bridged_uas.xml 'SIP/2\\.0 200'
+record="$(call_record "$call_id")"
+# The positive case: carried out, not declined, and the call kept as one the caller was transferred on.
+jq -e --arg to "$bot_refer_to" '.final_code == 200
+  and .outcome == {outcome: "transferred", to: "support", mode: "warm"}
+  and (.legs | any(.extension_number == $to and .outcome == "answered"))' <<<"$record" >/dev/null ||
+  fail "the call whose joined destination transferred the caller on was kept as $record"
+[ "$(logged siphon-pbx "the phone of a warm transfer's consult asked to transfer and it was declined")" -eq \
+  "$refused_lines_before" ] || fail "a transfer the consult phone asked for and that was carried out was logged as declined"
+[ "$(logged siphon-pbx "the consult phone's transfer landed")" -ge 1 ] ||
+  fail "the PBX did not record the consult phone's transfer landing"
+# The caller's audio reached the target (plain RTP at the caller, so the engine's own counter says so).
+transferred_legs="$(engine_legs_since "$engine_lines_before")"
+target_in="$(engine_leg_field "$transferred_legs" 6252 packets_out)"
+[ -n "$target_in" ] && [ "$target_in" -gt 0 ] ||
+  fail "the caller's audio did not reach the extension the consult phone transferred it to: $transferred_legs"
+
+refer_after_join busy phone_refers_to_a_busy_target_uas.xml phone_busy_uas.xml 'SIP/2\\.0 486'
+[ "$(logged siphon-pbx "the consult phone's transfer did not land; the caller is being put back with the phone")" -ge 1 ] ||
+  fail "the PBX did not put the caller back with the consult phone after a busy target"
+
 # The hold prompt is unset again, so nothing after this step holds the prompt and cannot delete it.
 warm_settings "" | jq -e '.hold_prompt == null and .silent_hold == false' >/dev/null ||
   fail "the hold prompt could not be unset"
