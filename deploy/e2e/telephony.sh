@@ -12845,6 +12845,9 @@ refer_after_join() {
   local label="$1" consult_scenario="$2" target_scenario="$3" sipfrag="$4"
   sed -e "s#REFER_TARGET#$bot_refer_to#" -e "s#EXPECTED_SIPFRAG#$sipfrag#" \
     "$here/$consult_scenario" >"$work/scenarios/$consult_scenario"
+  # Its own copy: a scenario this step rings with is not there unless a step copies it, and one that is
+  # missing makes the target's SIPp exit at once, which reads as a target that never answered.
+  cp "$here/$target_scenario" "$work/scenarios/$target_scenario"
   phone_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf "/scenarios/$consult_scenario" \
@@ -12866,8 +12869,10 @@ refer_after_join() {
     docker rm --force "$phone_container" "$target_container" >/dev/null 2>&1 || true
     fail "a joined warm transfer's destination that pressed transfer ($label) did not leave the caller where it should be"
   }
-  phone_passed "$phone_container" "the joined destination that pressed transfer ($label): 202, the sipfrag NOTIFYs, then its leg's own end"
+  # The target first: when the transfer does not land, its own SIPp screen says why, and the consult phone's
+  # failure (a BYE or a re-INVITE where it waits for the report) only says that it did not.
   phone_passed "$target_container" "the extension the consult phone transferred the caller to ($label)"
+  phone_passed "$phone_container" "the joined destination that pressed transfer ($label): 202, the sipfrag NOTIFYs, then its leg's own end"
   docker rm --force "$phone_container" "$target_container" >/dev/null 2>&1 || true
   warm_bot_saw "$call_id" >/dev/null
 }
