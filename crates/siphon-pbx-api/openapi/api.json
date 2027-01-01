@@ -5090,6 +5090,101 @@
         }
       }
     },
+    "/operator/organisations/{id}/trunks/{trunk_id}/presented-number": {
+      "put": {
+        "summary": "Set the number a call out over the trunk shows",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_trunks_trunk_id_presented_number",
+        "security": [
+          {
+            "operatorToken": [
+              "trunks:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "trunk_id",
+            "in": "path",
+            "required": true,
+            "description": "A trunk's id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "presented_number": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "One of the numbers assigned to this trunk (7 to 15 digits, not starting with 0, an optional leading +), or null to leave the number to the carrier."
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              },
+              "example": {
+                "presented_number": "+15550140"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The trunk, with the number set. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Trunk"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/operator/retention": {
       "get": {
         "summary": "The deployment's retention policy",

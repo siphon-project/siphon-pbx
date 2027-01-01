@@ -777,6 +777,10 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/trunks/{trunk_id}",
             get(routes::trunks::operator_get).delete(routes::trunks::operator_delete),
         )
+        .route(
+            "/operator/organisations/{id}/trunks/{trunk_id}/presented-number",
+            put(routes::numbers::operator_set_presented_number),
+        )
         // An organisation's own voice bots, set by name from a provisioning system. The settings, the secret
         // sealing and the audit entry are the organisation route's own, as the operator.
         .route(

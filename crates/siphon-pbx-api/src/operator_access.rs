@@ -299,6 +299,11 @@ pub const ROUTES: &[Route] = &[
         TRUNKS_WRITE,
     ),
     route(
+        "PUT",
+        "/operator/organisations/{id}/trunks/{trunk_id}/presented-number",
+        TRUNKS_WRITE,
+    ),
+    route(
         "DELETE",
         "/operator/organisations/{id}/trunks/{trunk_id}",
         TRUNKS_WRITE,
