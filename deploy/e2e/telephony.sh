@@ -4833,6 +4833,76 @@ jq -e --arg call "$withheld_call_id" '.[1].brief | .call_id == $call
 # And the record says it was withheld, where the first call above, from the same number, says it was not.
 call_record "$withheld_call_id" | jq -e '.caller_withheld == true' >/dev/null ||
   fail "the withheld caller's call was not kept as withheld: $(call_record "$withheld_call_id")"
+# What the bot is told of the steps before it. The operator's bot is set to `full`, so a call that rang an
+# extension nobody could reach (registered nowhere, so its port is `unavailable`) and then reached the bot has
+# to hand it that ring in `context.before`. The calls above are the control twice over: each reached the bot
+# with nothing before it, and the shape check held their brief to a fixture that has no `before` at all.
+before_extension=7953
+api_call POST /extensions "$(jq -cn --arg number "$before_extension" \
+  '{number: $number, name: "Before the bot", voicemail: false}')" >/dev/null
+before_flow="$(publish_flow "$(jq -cn --arg extension "$before_extension" '{
+  name: "Ring then the bot",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550236"]}},
+    {id: "desk", position: {x: 200, y: 0}, block: {type: "ring_extension", extension: $extension, timeout_secs: 10}},
+    {id: "ask", position: {x: 400, y: 0}, block: {type: "voice_bot",
+      instructions: "Answer questions about opening hours.", max_secs: 30}},
+    {id: "done", position: {x: 600, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "desk"},
+    {from: "desk", port: "no_answer", to: "ask"},
+    {from: "desk", port: "busy", to: "ask"},
+    {from: "desk", port: "unavailable", to: "ask"},
+    {from: "ask", port: "completed", to: "done"},
+    {from: "ask", port: "unavailable", to: "done"}
+  ]
+}')")"
+operator_bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$operator_bot_secret" --other-secret "$bot_secret" \
+  --finish --listen-secs 4 --linger-secs 1 --calls 1 --result /out/bot-before.json)"
+listening=""
+for _ in $(seq 40); do
+  if docker logs "$operator_bot_container" 2>&1 | grep "is listening on" >/dev/null; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || {
+  docker logs "$operator_bot_container" 2>&1 | tail -n 20 >&2
+  fail "the stub standing in for the operator's bot did not start listening for the call that rang first"
+}
+before_call_id="e2e-voice-before-$run@example.invalid"
+docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_voice_bot_uac.xml -i "$stack_address" -p 5083 -mi "$stack_address" -mp 6083 \
+  -s +15550236 -cid_str "$before_call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$before_call_id.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$before_call_id.log" >&2
+  docker logs "$operator_bot_container" 2>&1 | tail -n 20 >&2
+  fail "the call that rang an extension first did not complete with the operator's bot set"
+}
+timeout 30 docker wait "$operator_bot_container" >/dev/null 2>&1 || true
+docker logs "$operator_bot_container" >"$work/bot-before.log" 2>&1 || true
+docker rm --force "$operator_bot_container" >/dev/null 2>&1 || true
+operator_bot_container=""
+[ -s "$work/bot-before.json" ] || fail "the stub standing in for the operator's bot wrote no summary for the call that rang first"
+jq -e --arg call "$before_call_id" '.[0].brief | .call_id == $call
+  and (.context.before | map({kind, extension, outcome}))
+    == [{kind: "extension", extension: "7953", outcome: "unavailable"}]
+  and (.context.before[0].secs | type == "number")' \
+  <"$work/bot-before.json" >/dev/null ||
+  fail "the bot was not told the extension that could not be rung: $(jq -c '.[0].brief' <"$work/bot-before.json")"
+# In the published shape: the fixture's steps are an array of objects, and this brief's is too, beside
+# every other key of the brief the calls above were held to.
+[ "$(jq -c '.[0].brief' <"$work/bot-before.json" | jq -cS "$brief_shape")" = \
+  "$(jq -cS "$brief_shape" <"$here/voice-brief-before.fixture.json")" ] ||
+  fail "the brief of a call that rang first is not the published shape: $(jq -c '.[0].brief' <"$work/bot-before.json")"
+api_call DELETE "/flows/$before_flow" >/dev/null
+api_call DELETE "/extensions/$before_extension" >/dev/null
 # Once set, an external reference is neither changed nor removed: other systems find the organisation by it.
 # So clearing it is refused, and it stays; the set above, on this same path, is the control.
 cleared_status="$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$operator_cookies" \

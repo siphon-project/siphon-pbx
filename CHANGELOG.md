@@ -8,6 +8,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A voice bot set to `full` is told what the call went through before it reached the bot.** Its brief and the
+  Prepare request gain an optional `context.before`, oldest first: each extension rung, queue waited in, ring group,
+  bot or number the call was sent to, with `kind`, `extension`, `name`, `outcome` (the port the block was left by,
+  `unavailable` for an extension that could not be rung, do-not-disturb included) and `secs`. It is the same step
+  model the call history answers, read from the call's path, and is left out when nothing came first and at
+  `organisation` and `none`. Still version 1 of the context. A remote announcement endpoint and a consult are not told it.
 - **A program can read what happened to one call, while it is up and after it.** `GET /api/v1/calls/history?sip_call_id=`
   (or `?call_id=`) at the organisation's hostname, for a token with the new scope `calls:history`, and the same at
   `GET /operator/organisations/{organisation}/calls/history` for an operator session or an operator token with that

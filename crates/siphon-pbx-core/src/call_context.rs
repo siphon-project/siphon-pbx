@@ -24,6 +24,7 @@ use std::sync::{Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::model::FlowDirection;
 use siphon_pbx_flow::numbers::{self, NumberPlan};
+use siphon_pbx_flow::path::{CallStep, StepKind};
 use tokio_postgres::GenericClient;
 
 use crate::error::{Error, Result, parse_stored};
@@ -53,7 +54,7 @@ pub enum BotContext {
     None,
     /// Also which organisation the call belongs to.
     Organisation,
-    /// Also which number was called, who called it, which way the call is going and over which trunk.
+    /// Also which number was called, who called it, which way the call is going, over which trunk, and what the call went through before it reached the bot.
     Full,
 }
 
@@ -83,7 +84,7 @@ impl BotContext {
                 "The bot is also told which organisation the call belongs to: its id, name, time zone, language and external reference, and the names and descriptions of its transfer destinations (never where they lead). Nothing about the caller."
             }
             Self::Full => {
-                "The bot is also told the organisation and its transfer destinations' names and descriptions, the number called, the caller's number and name (and, on a call a carrier's core handed over, the number it vouches for), which way the call is going and the trunk it came over. A caller who withheld their number is sent only as withheld."
+                "The bot is also told the organisation and its transfer destinations' names and descriptions, the number called, the caller's number and name (and, on a call a carrier's core handed over, the number it vouches for), which way the call is going and the trunk it came over, A voice bot is also told what the call went through before it reached the bot: each extension it rang and queue it waited in, with how it ended and for how many seconds. A caller who withheld their number is sent only as withheld."
             }
         }
     }
@@ -148,6 +149,53 @@ pub struct CallContext {
     /// Whether the bot may name any number rather than a destination: the organisation allows it and the
     /// operator does not forbid it.
     pub any_number: bool,
+    /// What the call went through before it reached the bot, oldest first: the extensions it rang, the
+    /// queues it waited in, each with the port it was left by and how long it lasted. `full` only, and
+    /// absent when nothing came before the bot. Added within version 1: optional, and nothing existing
+    /// changed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<BeforeStep>,
+}
+
+/// One thing the call went through before it reached the bot: a [`CallStep`] that was left, as a bot is told
+/// it. The steps are the ones the call history answers (`siphon_pbx_flow::path`), so the model is one; only
+/// the times differ, as `secs` rather than two timestamps, because a bot asks "how long did it ring" and
+/// not "when". [`before_the_bot`] is the one place the conversion is made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BeforeStep {
+    pub kind: StepKind,
+    /// The extension, for a step that rang one; for a ring group or a queue, the one that answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension: Option<String>,
+    /// What the step is called in the organisation's directory, when it has a name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The port the block was left by: `no_answer`, `busy`, `unavailable` (an extension that could not be
+    /// rung at all, do-not-disturb included), `failover`, and so on; or `answered`, `abandoned`, `ended`.
+    pub outcome: String,
+    /// How long the call was in the step, in whole seconds, rounded.
+    pub secs: u64,
+}
+
+/// The steps a call went through before the bot, from the call's steps so far.
+///
+/// Only a step that was left is one: the one the call is in now is the bot's own, or what the bot is being
+/// brought into, and has no outcome to tell. Oldest first, as the steps are.
+pub fn before_the_bot(steps: &[CallStep]) -> Vec<BeforeStep> {
+    steps
+        .iter()
+        .filter_map(|step| {
+            let (outcome, ended) = (step.outcome.as_ref()?, step.ended_at?);
+            let millis = ended.duration_since(step.started_at).as_millis();
+            Some(BeforeStep {
+                kind: step.kind,
+                extension: step.extension.clone(),
+                name: step.name.clone(),
+                outcome: outcome.clone(),
+                secs: u64::try_from((millis.max(0) + 500) / 1000).unwrap_or(u64::MAX),
+            })
+        })
+        .collect()
 }
 
 /// Whose call it is.
@@ -319,6 +367,18 @@ pub fn presents<'a>(privacy: impl IntoIterator<Item = &'a str>) -> bool {
 /// The one place the level is read, so what each level carries cannot come to differ between the
 /// organisation's bots and the operator's.
 pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> Option<CallContext> {
+    build_after(level, facts, sources, Vec::new())
+}
+
+/// [`build`] for a bot, which is also told what the call went through before it reached the bot
+/// (`before`), at `full` and nowhere else: what the call did is part of whose call it is, and a bot told
+/// nothing about the caller is told nothing about that either.
+pub fn build_after(
+    level: BotContext,
+    facts: &CallFacts,
+    sources: ContextSources,
+    before: Vec<BeforeStep>,
+) -> Option<CallContext> {
     match level {
         BotContext::None => None,
         BotContext::Organisation => Some(CallContext {
@@ -330,6 +390,7 @@ pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> O
             trunk: None,
             destinations: sources.transfer.destinations,
             any_number: sources.transfer.any_number,
+            before: Vec::new(),
         }),
         BotContext::Full => {
             let plan = sources.dialling_plan.as_ref();
@@ -371,6 +432,7 @@ pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> O
                 trunk: sources.trunk,
                 destinations: sources.transfer.destinations,
                 any_number: sources.transfer.any_number,
+                before,
             })
         }
     }
@@ -1194,5 +1256,126 @@ mod tests {
             json(BotContext::Full, &open)["caller"]["asserted"],
             "+15550142"
         );
+    }
+    // ── what the call went through before the bot ──────────────────────────────────────────────────────
+
+    fn at(seconds: i64) -> jiff::Timestamp {
+        jiff::Timestamp::from_second(1_800_000_000 + seconds).expect("timestamp")
+    }
+
+    fn a_step(
+        kind: StepKind,
+        extension: Option<&str>,
+        outcome: Option<&str>,
+        (from, until): (i64, Option<i64>),
+    ) -> CallStep {
+        CallStep {
+            kind,
+            extension: extension.map(str::to_owned),
+            name: extension.map(|number| format!("Desk {number}")),
+            outcome: outcome.map(str::to_owned),
+            started_at: at(from),
+            ended_at: until.map(at),
+        }
+    }
+
+    fn told_before(level: BotContext, before: Vec<BeforeStep>) -> Option<serde_json::Value> {
+        build_after(level, &facts(), sources(), before)
+            .map(|context| serde_json::to_value(context).expect("serialize"))
+    }
+
+    #[test]
+    fn a_step_that_was_left_is_told_with_the_port_it_left_by_and_its_seconds_in_order() {
+        let steps = vec![
+            a_step(
+                StepKind::Extension,
+                Some("201"),
+                Some("no_answer"),
+                (0, Some(20)),
+            ),
+            a_step(
+                StepKind::Extension,
+                Some("202"),
+                Some("unavailable"),
+                (20, Some(20)),
+            ),
+            a_step(StepKind::Queue, None, Some("failover"), (20, Some(95))),
+            // The step the call is in: the bot's own, with no outcome to tell.
+            a_step(StepKind::VoiceBot, None, None, (95, None)),
+        ];
+        let before = before_the_bot(&steps);
+        assert_eq!(before.len(), 3, "{before:?}");
+        let context = told_before(BotContext::Full, before).expect("a context");
+        assert_eq!(
+            context["before"],
+            serde_json::json!([
+                { "kind": "extension", "extension": "201", "name": "Desk 201", "outcome": "no_answer", "secs": 20 },
+                { "kind": "extension", "extension": "202", "name": "Desk 202", "outcome": "unavailable", "secs": 0 },
+                { "kind": "queue", "outcome": "failover", "secs": 75 },
+            ])
+        );
+    }
+
+    #[test]
+    fn seconds_are_rounded_to_the_nearest_and_a_clock_that_ran_backwards_is_none() {
+        let millis = |from: i64, until: i64| {
+            let mut step = a_step(StepKind::Queue, None, Some("failover"), (0, Some(0)));
+            step.started_at = jiff::Timestamp::from_millisecond(from).expect("from");
+            step.ended_at = Some(jiff::Timestamp::from_millisecond(until).expect("until"));
+            before_the_bot(&[step])[0].secs
+        };
+        assert_eq!(millis(0, 1_499), 1);
+        assert_eq!(millis(0, 1_500), 2);
+        assert_eq!(millis(5_000, 4_000), 0);
+    }
+
+    #[test]
+    fn nothing_before_the_bot_leaves_the_field_out_altogether() {
+        // Only the step the call is in: nothing was left, so nothing is told.
+        let only_the_bot = before_the_bot(&[a_step(StepKind::VoiceBot, None, None, (0, None))]);
+        assert!(only_the_bot.is_empty());
+        let context = told_before(BotContext::Full, only_the_bot).expect("a context");
+        assert!(context.get("before").is_none(), "{context}");
+        // The control: one step that was left puts the same key there.
+        let one = before_the_bot(&[a_step(
+            StepKind::Queue,
+            None,
+            Some("failover"),
+            (0, Some(3)),
+        )]);
+        assert!(
+            told_before(BotContext::Full, one)
+                .expect("a context")
+                .get("before")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn only_a_bot_set_to_full_is_told_what_came_before_it() {
+        let left = before_the_bot(&[a_step(
+            StepKind::Extension,
+            Some("201"),
+            Some("no_answer"),
+            (0, Some(20)),
+        )]);
+        // The positive control: full, given the very same steps, says them.
+        assert_eq!(
+            told_before(BotContext::Full, left.clone()).expect("a context")["before"][0]["outcome"],
+            "no_answer"
+        );
+        let organisation = told_before(BotContext::Organisation, left.clone()).expect("a context");
+        assert!(organisation.get("before").is_none(), "{organisation}");
+        assert_eq!(told_before(BotContext::None, left), None);
+    }
+
+    #[test]
+    fn build_without_steps_is_build_after_with_none() {
+        for level in BotContext::ALL {
+            assert_eq!(
+                build(level, &facts(), sources()),
+                build_after(level, &facts(), sources(), Vec::new())
+            );
+        }
     }
 }

@@ -1859,7 +1859,9 @@ below), and, depending on the bot's `context` setting, a `context` object saying
   "trunk": { "id": "<uuid>", "name": "Carrier" },
   "destinations": [ { "name": "support", "description": "Problems with something already bought",
                       "modes": ["cold", "warm"] } ],
-  "any_number": false
+  "any_number": false,
+  "before": [ { "kind": "extension", "extension": "201", "name": "Reception", "outcome": "no_answer", "secs": 20 },
+              { "kind": "queue", "name": "Support", "outcome": "failover", "secs": 45 } ]
 }
 ```
 
@@ -1874,6 +1876,16 @@ below), and, depending on the bot's `context` setting, a `context` object saying
   not forbid it. Read on the call's path only for the call's own organisation, so one organisation's names
   never reach another's call; a test with two organisations and the one operator bot holds that, with each
   organisation's own brief as the control.
+- **`before`** is at `full` only, and is **absent** (never `[]`, never `null`) when nothing came before the bot. It
+  is what the call went through before it reached the bot, oldest first: each extension it rang, ring group, queue,
+  voice bot and number it was sent to, as `{kind, extension?, name?, outcome, secs}`. `outcome` is the port the
+  block was left by (`no_answer`, `busy`, `failover`, ...), `unavailable` for an extension that could not be rung at
+  all (not registered, or do-not-disturb), or `answered`, `abandoned`, `ended`; `secs` is how long the call was in
+  the step, in whole seconds, rounded. Only steps that were left are listed: the one the call is in is the bot's
+  own. It is built from the same steps the call history answers (`siphon_pbx_flow::path`, read from the call's
+  path), so the two cannot disagree, and it is the same list in the Prepare request's `context` and in the
+  brief's, because both are built by one function. A remote announcement endpoint and a consult are not told it.
+  Added within version 1: optional, and nothing existing changed.
 - **`full`** adds the rest, each field only where the call really carried it:
   - `called.uri` is the Request-URI exactly as it arrived; `called.number` its user part, in E.164 where it
     reads as one without guessing (already `+`; the organisation's international or national prefix, read

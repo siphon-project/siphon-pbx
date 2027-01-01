@@ -1,0 +1,75 @@
+{
+  "audio": {
+    "echo_cancellation": false,
+    "echo_delay_search_ms": 256,
+    "echo_long_tail": false,
+    "echo_residual_suppression": false,
+    "noise_suppression": false,
+    "ws_barge_in": false,
+    "ws_sample_rate": 16000,
+    "ws_vad": false,
+    "ws_vad_engine": "energy",
+    "ws_vad_hangover_ms": 200,
+    "ws_vad_min_speech_ms": 0,
+    "ws_vad_threshold": 1000000
+  },
+  "call_id": "b2b-00000000000000a1@example.invalid",
+  "context": {
+    "any_number": false,
+    "before": [
+      {
+        "extension": "201",
+        "kind": "extension",
+        "name": "Reception",
+        "outcome": "no_answer",
+        "secs": 20
+      },
+      {
+        "kind": "queue",
+        "name": "Support",
+        "outcome": "failover",
+        "secs": 45
+      }
+    ],
+    "called": {
+      "national": "15550100",
+      "number": "+15550100",
+      "routed": "+15550100",
+      "uri": "sip:+15550100@pbx.example.com;user=phone"
+    },
+    "caller": {
+      "display_name": "Test Caller",
+      "national": "15550142",
+      "number": "+15550142",
+      "privacy": "none"
+    },
+    "destinations": [
+      {
+        "description": "Problems with something already bought",
+        "modes": [
+          "cold",
+          "refer"
+        ],
+        "name": "support"
+      }
+    ],
+    "direction": "inbound",
+    "organisation": {
+      "external_ref": "CUST-0042",
+      "id": "00000000-0000-4000-8000-00000000000a",
+      "locale": "nl",
+      "name": "Example Office",
+      "time_zone": "Europe/Amsterdam"
+    },
+    "trunk": {
+      "id": "22222222-2222-4222-8222-222222222222",
+      "name": "Carrier"
+    },
+    "version": 1
+  },
+  "deadline_secs": 30,
+  "instructions": "Ask what the caller wants.",
+  "kind": "call",
+  "media": "bot_turns",
+  "options": []
+}

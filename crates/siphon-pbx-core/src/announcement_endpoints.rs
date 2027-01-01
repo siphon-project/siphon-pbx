@@ -549,6 +549,7 @@ fn test_context(level: BotContext, organisation: OrganisationContext) -> Option<
             trunk: None,
             destinations: Vec::new(),
             any_number: false,
+            before: Vec::new(),
         }),
     }
 }

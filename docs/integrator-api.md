@@ -1798,6 +1798,10 @@ after it. Name the call by its SIP Call-ID (`sip_call_id`, which a voice bot's b
 `call_id`) or by its own id (`call_id`, the one its [detail record](call-detail-records.md) is written under and the
 call events carry); exactly one, else `422`.
 
+A voice bot set to tell the call's context in `full` is handed the same steps, as `context.before` in its brief and
+in the Prepare request, oldest first and with `secs` in place of the two timestamps; the field is left out when
+nothing came before the bot.
+
 ```json
 {
   "call_id": "3f1c2a9e-8d4b-4c57-9a61-0b7e5d2c4f10",
