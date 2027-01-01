@@ -15,9 +15,10 @@
   the offer in its 200 (RFC 3261 section 13.2.1). The ACK must carry the answer, which is asserted too: an ACK
   without one leaves the phone's offer unanswered.
 
-  The bridge may then re-INVITE this phone onto the caller's media. It is answered, with the first payload
-  type and the crypto tag it offers, and waited past; whether it comes is siphon-sip's to decide, and the
-  audio the caller sends reaching this leg is asserted by the test from the engine's own counters.
+  The bridge may then re-INVITE this phone onto the caller's media: plain RTP, as a phone on UDP is given
+  (SDES goes to TLS phones only), observed as `RTP/AVP 0 101`. It is answered with the first payload type it
+  offers and waited past; whether it comes is siphon-sip's to decide, and the audio the caller sends reaching
+  this leg is asserted by the test from the engine's own counters.
 
   SRTP as `phone_answers_bridged_uas.xml` has it (the phone profile keys an SDES leg); the key is RFC 4568's
   own example. No media is sent: SIPp cannot encrypt.
@@ -87,12 +88,9 @@ a=sendrecv
   <label id="wait-for-the-release" />
   <recv request="INVITE" optional="true" next="re-offer">
     <action>
-      <ereg regexp="m=audio [0-9]+ RTP/SAVP ([0-9]+)" search_in="body"
+      <ereg regexp="m=audio [0-9]+ RTP/AVP ([0-9]+)" search_in="body"
             check_it="true" assign_to="reoffer,payload_type" />
       <log message="re-offered the caller's media, [$reoffer], first payload type [$payload_type]" />
-      <ereg regexp="a=crypto:([0-9]+) AES_CM_128_HMAC_SHA1_80" search_in="body"
-            check_it="true" assign_to="crypto,crypto_tag" />
-      <log message="re-offered SRTP, [$crypto], under tag [$crypto_tag]" />
     </action>
   </recv>
   <recv request="BYE" timeout="30000" next="released" />
@@ -117,8 +115,7 @@ o=phone 4371 4372 IN IP[local_ip_type] [local_ip]
 s=-
 c=IN IP[media_ip_type] [media_ip]
 t=0 0
-m=audio [media_port] RTP/SAVP [$payload_type]
-a=crypto:[$crypto_tag] AES_CM_128_HMAC_SHA1_80 inline:PS1uQCVeeCFCanVmcjpPywjNWhcYD0mXXtxaVBR/
+m=audio [media_port] RTP/AVP [$payload_type]
 ]]>
   </send>
   <recv request="ACK" timeout="20000" next="wait-for-the-release" />
