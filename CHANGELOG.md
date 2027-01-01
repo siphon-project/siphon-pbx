@@ -34,6 +34,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A voice bot reads an extension that rings a Teams user as reachable, and a queue's agents as present or not.** In
+  `GET /voice/sessions/{token}/destinations` an extension bound to a Teams user (and a ring group's `available`
+  count) read `unavailable` because no phone of it is registered. It now reads `available`, or `busy` while the
+  cluster has it on a call, as a queue judges its agents; one with neither a phone nor Teams still reads
+  `unavailable`. A queue destination gains `agents_present`, the members logged in and not away whatever they are
+  doing (the queue status's `away` and `logged_out` are left out), so 0 `agents_available` with some present means
+  everybody is busy and not that nobody is there. No migration.
 - **A phone rung through another node can transfer the call.** Its REFER was refused `603` by the node that
   rang it, which holds no flow for the call. That node now accepts it (`202`, `100 Trying`) and asks the node
   that owns the call, which judges it as it would a phone of its own and carries it out; the answer is reported

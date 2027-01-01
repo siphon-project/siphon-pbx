@@ -600,7 +600,7 @@ registration address, number or caller** is in it.
     { "name": "desks", "kind": "ring_group", "available": 2, "size": 3 },
     { "name": "mobile", "kind": "number", "state": "unknown" },
     { "name": "sales", "kind": "queue", "waiting": 3, "agents_available": 1,
-      "longest_wait_secs": 42, "expected_wait_secs": null }
+      "agents_present": 2, "longest_wait_secs": 42, "expected_wait_secs": null }
   ],
   "partial": false
 }
@@ -609,9 +609,15 @@ registration address, number or caller** is in it.
 - `extension`: `state` is `available` (registered and free), `busy` (on a call, or held in a queue's wrap-up) or
   `unavailable` (not registered). It is the very state a flow's Extension status block reads, **busy anywhere in
   the cluster**: an extension on a call another node carries is `busy` here and to that block in a flow alike.
-- `ring_group`: how many members are `available` now, of `size`.
+  An extension bound to a Microsoft Teams user has no phone registered but is reachable, so it reads `available`,
+  or `busy` while the cluster has it on a call; a queue judges its agents the same way. An extension with neither
+  a phone nor Teams reads `unavailable`.
+- `ring_group`: how many members are `available` now, of `size`, counting a Teams-bound member as above.
 - `number`: always `unknown`. The PBX cannot know whether somebody outside can take a call.
-- `queue`: `waiting` callers in line, `agents_available` (members free now), `longest_wait_secs` (the caller who
+- `queue`: `waiting` callers in line, `agents_available` (members free now), `agents_present` (members who are there: logged in and not away, whatever
+  they are doing, so on a call counts and a break, do-not-disturb or a logged-out member does not; the queue
+  status's `away` and `logged_out` are the ones left out, so `agents_available` 0 with `agents_present` above 0 is a
+  queue where everybody is busy, and both 0 one where nobody is there), `longest_wait_secs` (the caller who
   has waited longest), summed over every node that runs the queue. `expected_wait_secs` is **always `null` for now**:
   the queue does not estimate a wait yet, and a made-up number would be worse than none; an estimate will fill it
   in without changing the shape. A queue is one line kept by one owning node once every live node of the cluster

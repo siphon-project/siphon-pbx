@@ -380,6 +380,15 @@ pub enum MemberState {
     LoggedOut,
 }
 
+impl MemberState {
+    /// Whether the member is there: logged in and not away, whatever they are doing. Somebody who is on a call,
+    /// being offered one or wrapping up is present; somebody on a break, on do-not-disturb, unreachable or not
+    /// logged in is not.
+    pub fn is_present(self) -> bool {
+        !matches!(self, Self::Away | Self::LoggedOut)
+    }
+}
+
 /// The state of `member` in queue `id`, from the directory and what the cluster says it is `engaged` in.
 ///
 /// The first that applies wins: logged out, on a call, ringing, wrapping up, away, available. So an agent who is
@@ -1329,14 +1338,22 @@ fn seconds(value: u16) -> SignedDuration {
 /// registered here — that is what binding it to Teams means — so the registrar reads it as switched off, and
 /// a queue that went by that alone would never offer a caller to anybody who works in Teams. Teams' own
 /// presence is not something this PBX reads, so the honest answer is "reachable": a Teams user who is busy
-/// declines the offer, and the queue rests them as it rests a busy desk phone.
+/// declines the offer, and the queue rests them as it rests a busy desk phone. What the PBX does know is
+/// whether the cluster has them on a call, and then they read busy.
 ///
 /// **An agent with an Arnacon app counts as available although no phone of theirs is registered**: the app
 /// is rung beside the phones and woken by a push, so a switched-off desk phone does not make the agent
 /// unreachable. Do-not-disturb still keeps them out, and a phone on a call still makes them busy.
-fn agent_state(directory: &dyn Directory, extension: &ExtensionId) -> ExtensionState {
+///
+/// Public so a reader outside the running queue (a voice bot's view of its destinations) reads an extension
+/// exactly as the queue does.
+pub fn agent_state(directory: &dyn Directory, extension: &ExtensionId) -> ExtensionState {
     if directory.rings_teams(extension) {
-        return ExtensionState::Available;
+        return if directory.extension_state(extension) == ExtensionState::Busy {
+            ExtensionState::Busy
+        } else {
+            ExtensionState::Available
+        };
     }
     match directory.extension_state(extension) {
         ExtensionState::Unavailable

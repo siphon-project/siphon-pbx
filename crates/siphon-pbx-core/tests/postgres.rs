@@ -33448,6 +33448,65 @@ async fn the_directory_says_which_extensions_ring_a_teams_user() {
     test.finish().await.expect("cleanup");
 }
 
+/// **An extension bound to a Teams user is asked about in the cluster's busy view although no phone of it is
+/// registered**, so a Teams user on a call reads busy, as the voice bot's destination state and a queue both
+/// judge it. The free Teams-bound extension is the positive control (reads available), and an unbound one the
+/// cluster names reads unavailable: busy is never a way to make an extension that is nowhere reachable.
+#[tokio::test]
+async fn a_teams_bound_extension_on_a_call_reads_busy_and_an_unbound_unregistered_one_never_does() {
+    use siphon_pbx_core::teams::{self, NewTeamsLine};
+    use siphon_pbx_flow::queue::agent_state;
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    for number in ["251", "252", "253"] {
+        extensions::create(
+            database,
+            Actor::Operator(&operator),
+            &tenant,
+            &NewExtension {
+                number: ExtensionId::from(number),
+                name: "Sam Carter".to_owned(),
+                voicemail: false,
+            },
+        )
+        .await
+        .expect("extension");
+    }
+    for (extension, number) in [("251", "+15550102"), ("252", "+15550103")] {
+        teams::bind(
+            database,
+            Actor::Operator(&operator),
+            &tenant,
+            extension,
+            &NewTeamsLine {
+                number: number.to_owned(),
+            },
+        )
+        .await
+        .expect("bind");
+    }
+    // 251 is on a call, 253 is named by the cluster too but is neither registered nor bound.
+    let seen =
+        directory::load_with_cluster_busy(database, &tenant, now(), &BusyOn(&["251", "253"]))
+            .await
+            .expect("directory");
+    assert_eq!(
+        agent_state(&seen, &ExtensionId::from("251")),
+        ExtensionState::Busy
+    );
+    assert_eq!(
+        agent_state(&seen, &ExtensionId::from("252")),
+        ExtensionState::Available,
+        "bound and not on a call"
+    );
+    assert_eq!(
+        agent_state(&seen, &ExtensionId::from("253")),
+        ExtensionState::Unavailable
+    );
+    test.finish().await.expect("cleanup");
+}
+
 /// **The directory a flow runs against knows which extensions ring an Arnacon app**, and as which identity,
 /// from the organisation's own bindings and nobody else's: what the live ring adds beside the desk phones.
 #[tokio::test]
