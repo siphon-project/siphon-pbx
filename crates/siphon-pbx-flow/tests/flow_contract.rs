@@ -101,6 +101,9 @@ fn samples() -> Vec<Value> {
         // Every outbound trunk instead of a list, as the default outbound flow is written.
         json!({ "type": "dial_out", "trunks": [], "every_outbound_trunk": true,
                 "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),
+        // The trunk the call came in on first, presenting the number the caller dialled.
+        json!({ "type": "dial_out", "trunks": [], "every_outbound_trunk": true, "inbound_trunk_first": true,
+                "number": { "form": "e164" }, "caller_id": { "from": "called_number" }, "ring_secs": 30 }),
         // To a WhatsApp user, from a bound business number: no trunk, the number in E.164.
         json!({ "type": "dial_out", "trunks": [], "whatsapp": { "business_number": "+15550100123" },
                 "number": { "form": "e164" }, "caller_id": { "from": "trunk" }, "ring_secs": 30 }),

@@ -138,6 +138,33 @@ pub async fn owned(client: &impl GenericClient, tenant: &TenantId) -> Result<Own
     ))
 }
 
+/// The numbers assigned to each of the organisation's trunks, in the form the flow executor reads them: the
+/// ones a trunk is delivered and presents. A number assigned to no trunk is in no trunk's list.
+pub async fn by_trunk(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+) -> Result<std::collections::BTreeMap<TrunkId, OwnedNumbers>> {
+    let rows = client
+        .query(
+            "SELECT trunk_id::text, lower(span), upper(span) - 1 FROM organisation_numbers
+             WHERE tenant_id = $1::text::uuid AND trunk_id IS NOT NULL",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    let mut blocks: std::collections::BTreeMap<TrunkId, Vec<(i64, i64)>> =
+        std::collections::BTreeMap::new();
+    for row in &rows {
+        blocks
+            .entry(TrunkId::new(row.get::<_, String>(0)))
+            .or_default()
+            .push((row.get(1), row.get(2)));
+    }
+    Ok(blocks
+        .into_iter()
+        .map(|(trunk, blocks)| (trunk, OwnedNumbers::new(blocks)))
+        .collect())
+}
+
 /// Whether `number` is one of the organisation's own numbers, under either E.164 spelling. `false` for a
 /// number the list cannot hold.
 pub async fn owns(client: &impl GenericClient, tenant: &TenantId, number: &str) -> Result<bool> {

@@ -212,6 +212,7 @@ pub async fn route_a_number_out(
     tenant: &siphon_pbx_core::TenantId,
     number: &str,
     caller_number: &str,
+    inbound: Option<&siphon_pbx_flow::executor::InboundLeg>,
     emergency: Emergency,
     now: jiff::Timestamp,
 ) -> Result<OutboundRoute, Refused> {
@@ -255,6 +256,7 @@ pub async fn route_a_number_out(
         flow.directory.as_ref(),
         number,
         caller_number,
+        inbound,
         now,
     )
     .await

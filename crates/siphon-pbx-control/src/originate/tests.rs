@@ -108,6 +108,7 @@ fn outbound(trunks: &[&str]) -> Flow {
                 Block::DialOut(DialOut {
                     trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
                     every_outbound_trunk: false,
+                    inbound_trunk_first: false,
                     whatsapp: None,
                     to: None,
                     number: NumberForm::AsDialled,

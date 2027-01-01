@@ -145,6 +145,9 @@ pub enum IssueCode {
     /// A dial out to WhatsApp whose number form or caller ID is one the route would ignore: Meta takes E.164
     /// and the call presents the business number, so a block that says otherwise is wrong, not overridden.
     WhatsAppSetting,
+    /// A caller ID that presents the called number, where that cannot be: on a divert (which has no inbound
+    /// trunk to read it against), or with the number or trunk the executor fills in written into the block.
+    CalledNumberCallerId,
     /// A dial out to WhatsApp from a business number that is not bound to WhatsApp, or holds no SIP password,
     /// so it takes `no_route` until it does. A warning, not an error: the number may be bound next.
     WhatsAppNumberCannotCall,
@@ -1163,9 +1166,13 @@ fn check_block(
                         .to_owned(),
                 );
             }
+            check_called_number_caller_id(node, &block.caller_id, false, validation);
             check_ring_timeout(node, block.ring_secs, validation);
         }
         Block::Divert(block) => {
+            if let DivertTarget::Number(target) = &block.target {
+                check_called_number_caller_id(node, &target.caller_id, true, validation);
+            }
             match &block.target {
                 DivertTarget::Extension(target) => {
                     check_extension(node, &target.extension, directory, validation);
@@ -1991,6 +1998,37 @@ fn check_extension(
     }
 }
 
+/// A caller ID that presents the called number is the dial out's alone, and is set bare: the number and the
+/// trunk are what the executor decides when the call is placed, so a block that writes them would be
+/// ignored.
+fn check_called_number_caller_id(
+    node: &NodeId,
+    caller_id: &crate::model::CallerId,
+    on_a_divert: bool,
+    validation: &mut Validation,
+) {
+    let crate::model::CallerId::CalledNumber { number, trunk } = caller_id else {
+        return;
+    };
+    if on_a_divert {
+        validation.error(
+            IssueCode::CalledNumberCallerId,
+            Some(node),
+            None,
+            "a divert has no inbound trunk to present the called number against: choose another caller ID"
+                .to_owned(),
+        );
+    } else if number.is_some() || trunk.is_some() {
+        validation.error(
+            IssueCode::CalledNumberCallerId,
+            Some(node),
+            None,
+            "the called number caller ID is set as it is, with no number or trunk: the call decides both"
+                .to_owned(),
+        );
+    }
+}
+
 /// A dial out that goes to a WhatsApp user: no trunk beside it, a business number that is a number, the one
 /// number form and caller ID the route honours, and (as a warning) a business number that can place a call.
 fn check_dial_out_to_whatsapp(
@@ -2040,6 +2078,15 @@ fn check_dial_out_to_whatsapp(
             here,
             None,
             "WhatsApp takes numbers in E.164 only: set the number form to E.164".to_owned(),
+        );
+    }
+    if block.inbound_trunk_first {
+        validation.error(
+            IssueCode::WhatsAppSetting,
+            here,
+            None,
+            "a call to WhatsApp leaves through no trunk, so there is no inbound trunk to try first: turn it off"
+                .to_owned(),
         );
     }
     if block.caller_id != crate::model::CallerId::Trunk {
@@ -3464,6 +3511,7 @@ mod tests {
                     Block::DialOut(crate::model::DialOut {
                         trunks: vec![crate::ids::TrunkId::from("carrier")],
                         every_outbound_trunk: false,
+                        inbound_trunk_first: false,
                         whatsapp: None,
                         to: None,
                         number: form,

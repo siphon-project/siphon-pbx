@@ -484,6 +484,7 @@ fn a_second_prepare_block_forgets_the_first_ones_number() {
         dialled_number: DIALLED.to_owned(),
         caller_name: String::new(),
         caller_withheld: false,
+        inbound: None,
     };
     let now = "2026-09-16T15:28:00Z".parse().expect("time");
     let directory = directory();

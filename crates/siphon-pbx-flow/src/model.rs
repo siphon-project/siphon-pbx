@@ -1326,6 +1326,12 @@ pub struct DialOut {
     /// without touching the flow.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub every_outbound_trunk: bool,
+    /// Try the trunk the call came in on first, then the others in the order above. Only a call that arrived
+    /// over one of the organisation's trunks has such a trunk, and only one that carries calls out (and, where
+    /// the block names its trunks, that is named) is tried first; any other call, a phone's or one placed
+    /// through the API, keeps the order above exactly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inbound_trunk_first: bool,
     /// Send the call to a WhatsApp user instead of through a trunk: the dialled number is the user's,
     /// and the call is placed from one of the organisation's bound business numbers. Beside it the block
     /// names no trunk, the number goes out in E.164 (Meta takes no other form) and the caller ID is `trunk`,
@@ -1515,6 +1521,39 @@ pub enum CallerId {
     Caller,
     /// Ask the carrier to withhold the number.
     Withheld,
+    /// The number of the organisation's own that the inbound caller dialled, when that number is assigned to
+    /// the trunk the leg leaves through. Any other leg (the call has no inbound leg, the number is not the
+    /// organisation's, or it is assigned to another trunk) presents what [`Self::Trunk`] does, so a carrier is
+    /// never shown a number it did not assign.
+    ///
+    /// A flow's block sets it bare. The executor fills `number` and `trunk` when it places the call, so the
+    /// command carries the decision to the adapter that builds each trunk's leg; the validator refuses a block
+    /// that sets either.
+    CalledNumber {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trunk: Option<TrunkId>,
+    },
+}
+
+impl CallerId {
+    /// The caller ID the leg through `leg_trunk` presents: what the executor decided for a called-number
+    /// policy (the number on the trunk that owns it, the trunk's own everywhere else), and every other policy
+    /// unchanged.
+    #[must_use]
+    pub fn on_trunk(&self, leg_trunk: &TrunkId) -> CallerId {
+        match self {
+            Self::CalledNumber {
+                number: Some(number),
+                trunk: Some(owner),
+            } if owner == leg_trunk => Self::Fixed {
+                number: number.clone(),
+            },
+            Self::CalledNumber { .. } => Self::Trunk,
+            other => other.clone(),
+        }
+    }
 }
 
 /// Transcribe the call from here on.

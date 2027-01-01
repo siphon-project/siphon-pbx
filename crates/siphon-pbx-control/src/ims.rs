@@ -155,7 +155,10 @@ impl ImsSession {
             CallerId::Fixed { number } => phone_uri(number, domain),
             // The number a trunk is known by is, inside the IMS, the user's own identity: there is no
             // trunk, and the core already knows the user by it.
-            CallerId::Trunk | CallerId::Caller | CallerId::Withheld => self.served_identity(),
+            CallerId::Trunk
+            | CallerId::Caller
+            | CallerId::Withheld
+            | CallerId::CalledNumber { .. } => self.served_identity(),
         };
         let mut headers = self.charging_headers();
         let from = if matches!(caller_id, CallerId::Withheld) || self.caller_withheld {

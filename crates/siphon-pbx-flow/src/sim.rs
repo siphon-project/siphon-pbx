@@ -101,6 +101,11 @@ pub struct Scenario {
     /// Extensions not listed here cannot be reached.
     #[serde(default)]
     pub phones: BTreeMap<ExtensionId, Phone>,
+    /// The trunk the call arrives over and the number it was placed to there, for a flow that reads them: a dial
+    /// out set to try the inbound trunk first, or to present the called number. Nothing said means the call is
+    /// a phone's, with no inbound leg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound: Option<crate::executor::InboundLeg>,
     /// When the caller gives up, counted from the start of the call.
     #[serde(default)]
     pub caller_hangs_up_at_ms: Option<u64>,
@@ -1919,6 +1924,10 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.forwarding_trunks()
     }
 
+    fn trunk_owns_number(&self, trunk: &crate::ids::TrunkId, number: &str) -> bool {
+        self.inner.trunk_owns_number(trunk, number)
+    }
+
     fn whatsapp_number_places_calls(&self, number: &str) -> bool {
         self.inner.whatsapp_number_places_calls(number)
     }
@@ -2026,6 +2035,7 @@ pub fn simulate_with_ledger(
         caller_withheld: scenario.caller_withheld,
         caller_name: scenario.caller_name.clone(),
         dialled_number: scenario.dialled_number.clone(),
+        inbound: scenario.inbound.clone(),
     };
     let (mut executor, commands) = if scenario.answered_on_arrival {
         CallExecutor::start_answered(flow, call, scenario.start, &directory)

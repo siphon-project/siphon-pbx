@@ -745,6 +745,8 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         | IssueCode::WhatsAppBesideTrunks
         | IssueCode::InvalidWhatsAppNumber
         | IssueCode::WhatsAppSetting
+        // Where the called number may be presented is the flow language: the model has the schema for it.
+        | IssueCode::CalledNumberCallerId
         // Which number a dial out places, and the Prepare bot port that supplies it, are the graph's shape.
         | IssueCode::DialToAnotherVariable
         | IssueCode::NoPreparedNumber

@@ -351,6 +351,7 @@ fn scenario(start: &str) -> Scenario {
         keys: Vec::new(),
         phones: BTreeMap::new(),
         caller_hangs_up_at_ms: None,
+        inbound: None,
         caller_leaves_no_message: false,
         transcription: None,
         listening: None,
@@ -3354,6 +3355,7 @@ fn a_queue_block_that_could_not_put_the_caller_in_line_ends_the_wait_as_ended() 
         caller_name: String::new(),
         dialled_number: "+15550100".to_owned(),
         caller_withheld: false,
+        inbound: None,
     };
     let directory = directory();
     let (mut executor, _) =
@@ -3490,6 +3492,7 @@ fn start_call(flow: Arc<Flow>) -> (CallExecutor, Vec<Command>) {
             caller_withheld: false,
             caller_name: "Test Caller".to_owned(),
             dialled_number: "+15550100".to_owned(),
+            inbound: None,
         },
         at(WEDNESDAY_1728),
         &directory(),
@@ -4953,6 +4956,7 @@ fn dial_out_block() -> Block {
     Block::DialOut(DialOut {
         trunks: vec![TrunkId::from("carrier")],
         every_outbound_trunk: false,
+        inbound_trunk_first: false,
         whatsapp: None,
         to: None,
         number: NumberForm::E164,
@@ -5016,6 +5020,7 @@ fn a_dial_out_whose_every_trunk_is_at_its_limit_leaves_by_no_route() {
                 Block::DialOut(DialOut {
                     trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
                     every_outbound_trunk: false,
+                    inbound_trunk_first: false,
                     whatsapp: None,
                     to: None,
                     number: NumberForm::E164,
@@ -5452,6 +5457,7 @@ fn without_a_dialling_plan_a_dial_out_still_sends_a_number_the_trunk_takes_as_di
             Block::DialOut(DialOut {
                 trunks: vec![TrunkId::from("carrier")],
                 every_outbound_trunk: false,
+                inbound_trunk_first: false,
                 whatsapp: None,
                 to: None,
                 number: NumberForm::AsDialled,
@@ -5483,6 +5489,7 @@ fn delivered_and_sent_on(form: NumberForm) -> Simulation {
             Block::DialOut(DialOut {
                 trunks: vec![TrunkId::from("carrier")],
                 every_outbound_trunk: false,
+                inbound_trunk_first: false,
                 whatsapp: None,
                 to: None,
                 number: form,
@@ -7537,6 +7544,7 @@ fn a_block_that_needs_the_engines_audio_takes_it_back_from_the_bot_first() {
         Block::DialOut(DialOut {
             trunks: vec![TrunkId::from("carrier")],
             every_outbound_trunk: false,
+            inbound_trunk_first: false,
             whatsapp: None,
             to: None,
             number: NumberForm::E164,
@@ -8527,6 +8535,7 @@ fn a_bot_that_goes_away_while_its_transfer_rings_takes_unavailable_if_the_transf
         caller_withheld: false,
         caller_name: String::new(),
         dialled_number: "+15550100".to_owned(),
+        inbound: None,
     };
     let directory = directory();
     let (mut executor, _) = CallExecutor::start(Arc::clone(&flow), call.clone(), start, &directory);
@@ -9026,6 +9035,7 @@ fn warm_by_hand() -> (CallExecutor, StaticDirectory, Timestamp) {
         caller_name: String::new(),
         dialled_number: "+15550100".to_owned(),
         caller_withheld: false,
+        inbound: None,
     };
     let directory = directory();
     let (mut executor, _) = CallExecutor::start(flow, call, start, &directory);
@@ -9377,6 +9387,7 @@ fn a_withheld_callers_number_is_not_read_into_other_forms() {
                 caller_withheld: withheld,
                 caller_name: String::new(),
                 dialled_number: "+15550100".to_owned(),
+                inbound: None,
             },
             at(WEDNESDAY_1728),
             &directory,
@@ -10286,6 +10297,7 @@ fn dial_out_as_dialled(trunks: &[&str]) -> Block {
     Block::DialOut(DialOut {
         trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
         every_outbound_trunk: false,
+        inbound_trunk_first: false,
         whatsapp: None,
         to: None,
         number: NumberForm::AsDialled,
@@ -11429,6 +11441,7 @@ fn an_extension_the_directory_says_is_busy_does_not_count_as_available_to_an_ext
         caller_withheld: false,
         caller_name: String::new(),
         dialled_number: "+15550100".to_owned(),
+        inbound: None,
     };
     let start = at(WEDNESDAY_1728);
     for (state, ended_at) in [
@@ -12565,6 +12578,7 @@ fn dial_out_every_outbound_trunk() -> Block {
     Block::DialOut(DialOut {
         trunks: Vec::new(),
         every_outbound_trunk: true,
+        inbound_trunk_first: false,
         whatsapp: None,
         to: None,
         number: NumberForm::E164,
@@ -12642,6 +12656,7 @@ fn every_outbound_trunk_beside_a_list_is_refused_and_with_no_trunk_yet_only_warn
     let mut both = DialOut {
         trunks: vec![TrunkId::from("carrier")],
         every_outbound_trunk: true,
+        inbound_trunk_first: false,
         whatsapp: None,
         to: None,
         number: NumberForm::E164,
@@ -12844,6 +12859,7 @@ fn dial_out_to_whatsapp(business_number: &str) -> DialOut {
     DialOut {
         trunks: Vec::new(),
         every_outbound_trunk: false,
+        inbound_trunk_first: false,
         whatsapp: Some(siphon_pbx_flow::model::DialOutWhatsApp {
             business_number: business_number.to_owned(),
         }),
@@ -13360,6 +13376,7 @@ fn queued_by_hand(breakout_key: Option<char>) -> (CallExecutor, StaticDirectory,
         caller_name: String::new(),
         dialled_number: "+15550100".to_owned(),
         caller_withheld: false,
+        inbound: None,
     };
     let directory = directory();
     let (mut executor, _) = CallExecutor::start(flow, call, start, &directory);
@@ -14664,6 +14681,7 @@ fn a_note_beside_the_flow_reaches_the_path_and_moves_nothing() {
         caller_withheld: false,
         caller_name: String::new(),
         dialled_number: "+15550100".to_owned(),
+        inbound: None,
     };
     let directory = directory();
     let (mut executor, _) = CallExecutor::start(flow, call, start, &directory);

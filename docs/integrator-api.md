@@ -1369,12 +1369,28 @@ and a bot's callback are placed through.
 **It names no trunk**, so trunks can be added, replaced and deleted without touching it. With no outbound trunk
 yet it is still made, and a call through it takes no route until one is added.
 
-The body chooses what the carrier is sent; `{}` takes both defaults:
+The body chooses which trunk is tried first and what the carrier is sent; `{}` takes every default:
 
 | Field | Default | |
 | --- | --- | --- |
+| `trunks` | `"name_order"` | Which trunk is tried first. `name_order` tries every trunk that carries calls out in name order. `inbound_first` tries **the trunk the call came in on** first, then the rest in name order: a voice bot's transfer of a call that arrived over a second carrier leaves over that carrier. Only a trunk that carries calls out leads. A call with no inbound leg (an extension's call, one placed through the API, a bot's callback) keeps name order. |
 | `number` | `{"form": "e164"}` | The form the number is sent in: `e164`, `national_dialling` (needs the organisation's dialling plan), `as_dialled`, or `{"form": "digits", "strip_prefix": "...", "prepend": "..."}`. |
-| `caller_id` | `{"from": "trunk"}` | What the far end is told the call is from: `trunk` (the trunk's own identity, which a carrier always accepts), `{"from": "fixed", "number": "+..."}`, `caller` or `withheld`. |
+| `caller_id` | `{"from": "trunk"}` | What the far end is told the call is from: `trunk` (the trunk's own identity, which a carrier always accepts), `{"from": "fixed", "number": "+..."}`, `caller`, `withheld`, or `{"from": "called_number"}`. |
+
+`{"from": "called_number"}` presents the organisation's number that the caller dialled, **when that number is
+assigned to the trunk the leg leaves through** (the trunk set on the number, under the organisation's numbers).
+Every other leg falls back to what `trunk` does: a call with no inbound leg, a number the organisation does not own
+or has assigned to no trunk, and the legs through the other trunks when the first cannot take the call, so a
+carrier is never shown a number it did not assign. Set it bare: a `number` or `trunk` written beside it is
+refused `422 invalid`. The two choices are independent, and together they send a bot's transfer out over the
+trunk the call came in on, as the number the caller dialled:
+
+```json
+{ "trunks": "inbound_first", "caller_id": { "from": "called_number" } }
+```
+
+The same two settings are on the flow's Dial out block (`inbound_trunk_first: true` and caller ID `called_number`),
+so the flow editor, the MCP tools and the flow schema carry them.
 
 ```json
 { "flow_id": "2f4a6c8e-1b3d-4e5f-8a7b-9c0d1e2f3a4b", "flow_name": "Calls going out" }

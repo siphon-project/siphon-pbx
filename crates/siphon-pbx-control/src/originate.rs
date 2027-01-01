@@ -899,6 +899,8 @@ impl Run<'_> {
                 flow.directory.as_ref(),
                 &self.request.to,
                 caller_number,
+                // A call placed through the API has no inbound leg.
+                None,
                 now,
             )
             .await
@@ -947,7 +949,7 @@ impl Run<'_> {
                     CallerOrigin::RegisteredPhone,
                     &number,
                     route,
-                    &caller_id,
+                    &caller_id.on_trunk(trunk),
                     caller_number,
                     local_domain.as_deref(),
                 ) {

@@ -758,6 +758,7 @@ mod tests {
             Block::DialOut(DialOut {
                 trunks: Vec::new(),
                 every_outbound_trunk: true,
+                inbound_trunk_first: false,
                 whatsapp: None,
                 to: Some(DialTo::Variable {
                     name: variable::PREPARED_NUMBER.to_owned(),
@@ -978,6 +979,7 @@ mod tests {
                 Block::DialOut(DialOut {
                     trunks: vec![TrunkId::from("carrier")],
                     every_outbound_trunk: false,
+                    inbound_trunk_first: false,
                     whatsapp: None,
                     to: None,
                     number: siphon_pbx_flow::numbers::NumberForm::E164,

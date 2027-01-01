@@ -606,6 +606,10 @@
           "type": "boolean",
           "description": "Try every trunk of the organisation that carries calls out, in name order, as they are when the call is placed, instead of a list. Names no trunk, so a trunk can be replaced without editing the flow."
         },
+        "inbound_trunk_first": {
+          "type": "boolean",
+          "description": "Try the trunk the call came in on first, then the others in the order above. Only a call that arrived over one of the organisation's trunks has one, and only a trunk that carries calls out (and, where trunks are listed, is listed) leads; any other call, such as a phone's, keeps the order above. Not with whatsapp."
+        },
         "whatsapp": {
           "type": "object",
           "description": "Send the call to a WhatsApp user instead of through a trunk: the dialled number is the user's, placed from one of the organisation's business numbers that is bound to WhatsApp with its SIP password stored. Beside it trunks is empty, every_outbound_trunk is not set, number is e164 and caller_id is trunk (which here means the business number). A business number that cannot place a call takes no_route.",
@@ -637,10 +641,10 @@
         },
         "caller_id": {
           "type": "object",
-          "description": "What the far end is told the call is from.",
+          "description": "What the far end is told the call is from. called_number presents the number of the organisation's own that the inbound caller dialled, when it is assigned to the trunk the call leaves through; otherwise the trunk's own number, as trunk does. Set it bare, with no number. It is this block's alone: a divert has no inbound trunk.",
           "required": ["from"],
           "properties": {
-            "from": { "enum": ["trunk", "fixed", "caller", "withheld"] },
+            "from": { "enum": ["trunk", "fixed", "caller", "withheld", "called_number"] },
             "number": { "type": "string" }
           }
         },

@@ -25,6 +25,27 @@ pub(crate) enum InboundTrunk {
     Asked(Option<siphon_pbx_core::TrunkId>),
 }
 
+/// The leg a call arrived on, for the flow's dial outs to read: the trunk it came in over and the number it was
+/// placed to there, the lookup's E.164 where it matched one. `None` for a call that came in over no trunk of the
+/// organisation, or whose trunk was not asked (a call this PBX placed).
+pub(crate) fn inbound_leg(
+    trunk: &InboundTrunk,
+    routed_number: Option<&str>,
+    dialled_number: Option<&str>,
+) -> Option<siphon_pbx_flow::executor::InboundLeg> {
+    let InboundTrunk::Asked(Some(trunk)) = trunk else {
+        return None;
+    };
+    Some(siphon_pbx_flow::executor::InboundLeg {
+        trunk: siphon_pbx_flow::ids::TrunkId::from(trunk.to_string()),
+        // With neither known no number is owned, so a called-number caller ID falls back, as it should.
+        called_number: routed_number
+            .or(dialled_number)
+            .unwrap_or_default()
+            .to_owned(),
+    })
+}
+
 /// What a call arriving over a trunk was answered by that trunk's limits.
 pub(super) enum Arrival {
     /// It goes on into its flow, holding the trunk's slot when the trunk is limited.
@@ -125,6 +146,15 @@ pub(super) async fn admit_from_its_trunk(
 }
 
 impl Calling<'_> {
+    /// The leg this call arrived on, for a dial out placed on its behalf to read: see [`inbound_leg`].
+    pub(super) fn inbound_leg(&self) -> Option<siphon_pbx_flow::executor::InboundLeg> {
+        inbound_leg(
+            &self.inbound_trunk,
+            self.call_facts.routed_number.as_deref(),
+            self.call_facts.called_number.as_deref(),
+        )
+    }
+
     /// Ask `trunk`'s limits to let a call out of this one through it. `true` when it may go, holding the
     /// trunk's slot when the trunk is limited, for as long as `until` says; `false` when a limit refuses it
     /// now, or when the limits cannot be read, so the trunk is skipped as one that cannot take the call: see

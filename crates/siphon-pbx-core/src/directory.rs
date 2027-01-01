@@ -368,6 +368,14 @@ pub async fn load_with_live_states(
         crate::numbers::owned(&*connection, tenant).await?
     };
     directory = directory.with_owned_numbers(owned);
+    // Which of them each trunk is delivered and presents, which a called-number caller ID reads.
+    let by_trunk = {
+        let connection = database.get().await?;
+        crate::numbers::by_trunk(&*connection, tenant).await?
+    };
+    for (trunk, numbers) in by_trunk {
+        directory = directory.with_trunk_numbers(TrunkId::from(trunk.to_string()), numbers);
+    }
     // Which bots exist, never where any of them is: a flow names a bot, and what the validator and the
     // executor have to settle is which bot a voice block resolves to. The endpoint is read on the call's
     // own path, by the adapter, once that is settled.

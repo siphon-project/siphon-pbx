@@ -140,6 +140,19 @@ pub struct CallInfo {
     pub caller_withheld: bool,
     pub caller_name: String,
     pub dialled_number: String,
+    /// The trunk the call arrived over and the number it was placed to there, when it arrived over one of the
+    /// organisation's trunks: what a dial out set to try the inbound trunk first, or to present the called
+    /// number, reads. `None` for every other call.
+    pub inbound: Option<InboundLeg>,
+}
+
+/// The leg a call arrived on, over one of the organisation's trunks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct InboundLeg {
+    pub trunk: TrunkId,
+    /// The number the caller dialled, as the organisation's inbound lookup matched it (E.164 where it could
+    /// be read), which is not the number the flow is dialling out to.
+    pub called_number: String,
 }
 
 /// A timer the executor asked for; events carry it back so a stale timer is recognised.
@@ -1544,12 +1557,55 @@ fn unwritable_reason(number: &str, unwritable: numbers::Unwritable) -> String {
 }
 
 /// The trunks a dial out offers the call to: its own list, or every trunk of the organisation that
-/// carries calls out, in the order the call's directory holds them.
-fn dial_out_trunks(block: &crate::model::DialOut, directory: &dyn Directory) -> Vec<TrunkId> {
-    if block.every_outbound_trunk {
+/// carries calls out, in the order the call's directory holds them. With `inbound_trunk_first` the trunk
+/// the call came in on leads, when it is one of those offered and carries calls out itself; the rest keep
+/// their order.
+fn dial_out_trunks(
+    block: &crate::model::DialOut,
+    inbound: Option<&InboundLeg>,
+    directory: &dyn Directory,
+) -> Vec<TrunkId> {
+    let mut trunks = if block.every_outbound_trunk {
         directory.forwarding_trunks().to_vec()
     } else {
         block.trunks.clone()
+    };
+    let carries_calls_out = |trunk: &TrunkId| directory.forwarding_trunks().contains(trunk);
+    if let Some(leg) = inbound.filter(|_| block.inbound_trunk_first)
+        && let Some(position) = trunks.iter().position(|trunk| *trunk == leg.trunk)
+        && carries_calls_out(&leg.trunk)
+    {
+        let inbound_trunk = trunks.remove(position);
+        trunks.insert(0, inbound_trunk);
+    }
+    trunks
+}
+
+/// The caller ID a dial out over `trunks` places its call with. A called-number policy is decided here, where
+/// the directory knows which trunk holds the number: the leg through that trunk presents the number, and a
+/// call with no inbound leg, or whose number none of `trunks` holds, presents the trunk's own, which is what
+/// [`CallerId::Trunk`] does.
+fn dial_out_caller_id(
+    caller_id: &CallerId,
+    inbound: Option<&InboundLeg>,
+    trunks: &[TrunkId],
+    directory: &dyn Directory,
+) -> CallerId {
+    let CallerId::CalledNumber { .. } = caller_id else {
+        return caller_id.clone();
+    };
+    let Some(leg) = inbound else {
+        return CallerId::Trunk;
+    };
+    match trunks
+        .iter()
+        .find(|trunk| directory.trunk_owns_number(trunk, &leg.called_number))
+    {
+        Some(owner) => CallerId::CalledNumber {
+            number: Some(leg.called_number.clone()),
+            trunk: Some(owner.clone()),
+        },
+        None => CallerId::Trunk,
     }
 }
 
@@ -1665,6 +1721,8 @@ pub struct CallExecutor {
     media_settled: bool,
     /// Whether the caller withheld their identity, for an extension that rejects anonymous callers to read.
     caller_withheld: bool,
+    /// The trunk the call arrived over, and the number dialled there. See [`CallInfo::inbound`].
+    inbound: Option<InboundLeg>,
     phase: Phase,
     next_timer: u64,
     instant_steps: u32,
@@ -1796,6 +1854,7 @@ impl CallExecutor {
             bot_holds_the_audio: false,
             media_settled: false,
             caller_withheld: call.caller_withheld,
+            inbound: call.inbound.clone(),
             phase: Phase::Finished,
             next_timer: 0,
             instant_steps: 0,
@@ -2535,7 +2594,7 @@ impl CallExecutor {
                             Err(reason) => self.follow(&node.id, port::NO_ROUTE, reason, now, out),
                         }
                     } else {
-                        let offered = dial_out_trunks(block, directory);
+                        let offered = dial_out_trunks(block, self.inbound.as_ref(), directory);
                         let trunks = trunks_taking(directory, &dialled, &offered);
                         if offered.is_empty() {
                             self.follow(
@@ -2562,10 +2621,16 @@ impl CallExecutor {
                                 &block.number,
                             ) {
                                 Ok(number) => {
+                                    let caller_id = dial_out_caller_id(
+                                        &block.caller_id,
+                                        self.inbound.as_ref(),
+                                        &trunks,
+                                        directory,
+                                    );
                                     out.push(Command::DialOut {
                                         trunks,
                                         number: number.clone(),
-                                        caller_id: block.caller_id.clone(),
+                                        caller_id,
                                         timeout_ms: u64::from(block.ring_secs) * 1000,
                                     });
                                     self.phase = Phase::DiallingOut {

@@ -215,8 +215,15 @@ export function blockParams(block: Block, directory: Directory): string[] {
       if (!queue) return [];
       return [agentSummary(queue.members), `max wait ${duration(queue.max_wait_secs * 1000)}`];
     }
-    case "dial_out":
-      return block.to ? ["the number the bot gave", `${block.ring_secs} s`] : [`${block.ring_secs} s`];
+    case "dial_out": {
+      // What makes this block leave differently for one call than another, said where it is read.
+      const lines: string[] = [];
+      if (block.to) lines.push("the number the bot gave");
+      if (block.inbound_trunk_first) lines.push("the inbound trunk first");
+      if (block.caller_id.from === "called_number") lines.push("shows the number dialled");
+      lines.push(`${block.ring_secs} s`);
+      return lines;
+    }
     case "divert": {
       const why = DIVERT_REASON_LABELS[block.reason].toLowerCase();
       const target = block.target;
