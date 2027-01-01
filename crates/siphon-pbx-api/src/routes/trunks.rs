@@ -262,9 +262,30 @@ pub async fn delete(
     Ok((StatusCode::NO_CONTENT, no_store()))
 }
 
+/// A trunk as the operator reads it: the trunk, and where its outbound registration stands over every live
+/// node ([`registrations::summarise`]). Read-only, and only in the operator's reads.
+#[derive(Serialize)]
+struct OperatorTrunk {
+    #[serde(flatten)]
+    trunk: trunks::Trunk,
+    registration: registrations::RegistrationSummary,
+}
+
+fn with_registration(trunk: trunks::Trunk, reports: &[TrunkRegistration]) -> OperatorTrunk {
+    let own: Vec<&TrunkRegistration> = reports
+        .iter()
+        .filter(|report| report.trunk_id == trunk.id)
+        .collect();
+    let registration = registrations::summarise(trunk.registers, &own);
+    OperatorTrunk {
+        trunk,
+        registration,
+    }
+}
+
 /// An organisation's trunks, for the operator: from the console or with a `trunks:read` token. As the
-/// organisation's own list answers, for an organisation that exists; an unknown one is a 404, not an
-/// empty list.
+/// organisation's own list answers, for an organisation that exists, each with its registration; an unknown
+/// one is a 404, not an empty list.
 pub async fn operator_list(
     State(state): State<AppState>,
     CurrentOperator(_operator): CurrentOperator,
@@ -272,13 +293,16 @@ pub async fn operator_list(
 ) -> ApiResult<impl IntoResponse> {
     let tenant = organisation_id(&id)?;
     tenants::get(&state.database, &tenant).await?;
-    Ok((
-        no_store(),
-        Json(trunks::list(&state.database, &tenant).await?),
-    ))
+    let reports = registrations::list_trunks(&state.database, &tenant).await?;
+    let listed: Vec<OperatorTrunk> = trunks::list(&state.database, &tenant)
+        .await?
+        .into_iter()
+        .map(|trunk| with_registration(trunk, &reports))
+        .collect();
+    Ok((no_store(), Json(listed)))
 }
 
-/// One of an organisation's trunks, for the operator.
+/// One of an organisation's trunks, for the operator, with its registration.
 pub async fn operator_get(
     State(state): State<AppState>,
     CurrentOperator(_operator): CurrentOperator,
@@ -287,7 +311,8 @@ pub async fn operator_get(
     let tenant = organisation_id(&id)?;
     tenants::get(&state.database, &tenant).await?;
     let trunk = trunks::get(&state.database, &tenant, &TrunkId::new(trunk_id)).await?;
-    Ok((no_store(), Json(trunk)))
+    let reports = registrations::list_trunks(&state.database, &tenant).await?;
+    Ok((no_store(), Json(with_registration(trunk, &reports))))
 }
 
 /// Set an organisation's trunk of this name to exactly the body: created (201) when it has none, changed

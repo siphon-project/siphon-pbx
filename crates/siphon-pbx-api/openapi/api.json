@@ -13178,6 +13178,42 @@
               "null"
             ],
             "description": "The calls the trunk carries now, across every node, as its limits count them. Null for a trunk with no limit, which counts nothing; a limit set while calls are up counts only the calls that start after it."
+          },
+          "registration": {
+            "type": "object",
+            "description": "Only in the operator's reads of a trunk (GET), where it is always present; absent from every other answer. Where the trunk's outbound registration stands, aggregated over the live nodes: registered when any node holds it (at: the latest such report), else refused when any node was refused (code and at: the most recent refusal, code null when the carrier gave no SIP answer), else registering (at: the latest report of any kind, null when none), and not_registering for a trunk that does not register.",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "registered",
+                  "registering",
+                  "refused",
+                  "not_registering"
+                ]
+              },
+              "code": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "The SIP status the carrier refused with; only for refused."
+              },
+              "at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "When the report the state rests on was made."
+              }
+            },
+            "required": [
+              "at",
+              "code",
+              "state"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [

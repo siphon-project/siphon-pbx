@@ -815,9 +815,80 @@ pub async fn prune(database: &Database) -> Result<u64> {
     Ok(bindings + trunks)
 }
 
+/// Where a trunk's outbound registration stands, as the operator's read puts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationStatus {
+    /// At least one live node holds the registration.
+    Registered,
+    /// The trunk registers and no live node holds it, and none was refused: nothing reported yet, or the
+    /// node's siphon-sip reports it unregistered, which is a registration it is about to make.
+    Registering,
+    /// The trunk registers, no live node holds it and at least one was refused or did not get an answer.
+    Refused,
+    /// The trunk does not register, so there is no registration to read.
+    NotRegistering,
+}
+
+/// A trunk's outbound registration aggregated over the nodes that report it.
+///
+/// The rule, in order: a trunk that does not register is `not_registering`, whatever stale rows remain.
+/// Otherwise `registered` when any live node holds the registration (`at` is the latest such report);
+/// else `refused` when any live node reports a failure (`code` and `at` are those of the most recently
+/// reported failure, `code` null when the attempt got no SIP answer); else `registering` (`at` is the latest
+/// report of any kind, null when no node has reported). A node that stopped beating is not read
+/// ([`list_trunks`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RegistrationSummary {
+    pub state: RegistrationStatus,
+    /// The SIP status the carrier refused with, only for `refused`.
+    pub code: Option<u16>,
+    /// When the report the state rests on was made.
+    pub at: Option<jiff::Timestamp>,
+}
+
+/// Aggregate the reports of one trunk over the nodes ([`RegistrationSummary`] has the rule).
+pub fn summarise(registers: bool, reports: &[&TrunkRegistration]) -> RegistrationSummary {
+    let latest = |state: Option<TrunkState>| {
+        reports
+            .iter()
+            .filter(|report| state.is_none_or(|wanted| report.state == wanted))
+            .max_by_key(|report| report.updated_at)
+    };
+    if !registers {
+        return RegistrationSummary {
+            state: RegistrationStatus::NotRegistering,
+            code: None,
+            at: None,
+        };
+    }
+    if let Some(held) = latest(Some(TrunkState::Registered)) {
+        return RegistrationSummary {
+            state: RegistrationStatus::Registered,
+            code: None,
+            at: Some(held.updated_at),
+        };
+    }
+    if let Some(refused) = latest(Some(TrunkState::Failed)) {
+        return RegistrationSummary {
+            state: RegistrationStatus::Refused,
+            code: refused
+                .status_code
+                .and_then(|code| u16::try_from(code).ok()),
+            at: Some(refused.updated_at),
+        };
+    }
+    RegistrationSummary {
+        state: RegistrationStatus::Registering,
+        code: None,
+        at: latest(None).map(|report| report.updated_at),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_browser_source;
+    use super::{RegistrationStatus, RegistrationSummary, TrunkRegistration, summarise};
 
     #[test]
     fn a_websocket_uri_is_a_browsers_and_every_other_transport_is_not() {
@@ -964,5 +1035,127 @@ mod tests {
         ] {
             assert!(TrunkState::is_known_state(known), "{known:?}");
         }
+    }
+
+    fn report(node: &str, state: TrunkState, code: Option<i32>, at: &str) -> TrunkRegistration {
+        TrunkRegistration {
+            trunk_id: TrunkId::new("5d0e8b2a-7f41-4c93-b6a0-3e9f1c2d4a5b"),
+            node: node.to_owned(),
+            state,
+            expires_at: None,
+            failure_count: 0,
+            status_code: code,
+            updated_at: at.parse().expect("timestamp"),
+        }
+    }
+
+    fn summary_of(registers: bool, reports: &[TrunkRegistration]) -> RegistrationSummary {
+        summarise(registers, &reports.iter().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_trunk_that_does_not_register_reads_not_registering_whatever_rows_remain() {
+        let stale = [report(
+            "a",
+            TrunkState::Failed,
+            Some(403),
+            "2026-12-01T10:00:00Z",
+        )];
+        let summary = summary_of(false, &stale);
+        assert_eq!(summary.state, RegistrationStatus::NotRegistering);
+        assert_eq!((summary.code, summary.at), (None, None));
+        // The control: the same rows on a trunk that does register are read.
+        assert_eq!(summary_of(true, &stale).state, RegistrationStatus::Refused);
+    }
+
+    #[test]
+    fn a_registering_trunk_nobody_has_reported_is_registering_with_no_time() {
+        let summary = summary_of(true, &[]);
+        assert_eq!(summary.state, RegistrationStatus::Registering);
+        assert_eq!((summary.code, summary.at), (None, None));
+    }
+
+    #[test]
+    fn an_unregistered_report_is_registering_at_its_time() {
+        let summary = summary_of(
+            true,
+            &[report(
+                "a",
+                TrunkState::Deregistered,
+                None,
+                "2026-12-01T10:00:00Z",
+            )],
+        );
+        assert_eq!(summary.state, RegistrationStatus::Registering);
+        assert_eq!(
+            summary.at,
+            Some("2026-12-01T10:00:00Z".parse().expect("time"))
+        );
+    }
+
+    #[test]
+    fn a_registered_report_is_registered_with_no_code() {
+        let summary = summary_of(
+            true,
+            &[report(
+                "a",
+                TrunkState::Registered,
+                None,
+                "2026-12-01T10:00:00Z",
+            )],
+        );
+        assert_eq!(summary.state, RegistrationStatus::Registered);
+        assert_eq!(summary.code, None);
+    }
+
+    #[test]
+    fn one_node_holding_the_registration_outweighs_another_that_was_refused() {
+        let reports = [
+            report("a", TrunkState::Failed, Some(403), "2026-12-01T10:05:00Z"),
+            report("b", TrunkState::Registered, None, "2026-12-01T10:00:00Z"),
+        ];
+        let summary = summary_of(true, &reports);
+        assert_eq!(summary.state, RegistrationStatus::Registered);
+        assert_eq!(summary.code, None);
+        assert_eq!(
+            summary.at,
+            Some("2026-12-01T10:00:00Z".parse().expect("time"))
+        );
+        // The control: without the node that holds it, the refusal is what is read.
+        assert_eq!(
+            summary_of(true, &reports[..1]).state,
+            RegistrationStatus::Refused
+        );
+    }
+
+    #[test]
+    fn refusals_on_two_nodes_read_the_latest_code_and_a_refusal_outweighs_an_unregistered_node() {
+        let reports = [
+            report("a", TrunkState::Failed, Some(401), "2026-12-01T10:00:00Z"),
+            report("b", TrunkState::Failed, Some(403), "2026-12-01T10:07:00Z"),
+            report("c", TrunkState::Deregistered, None, "2026-12-01T10:09:00Z"),
+        ];
+        let summary = summary_of(true, &reports);
+        assert_eq!(summary.state, RegistrationStatus::Refused);
+        assert_eq!(summary.code, Some(403));
+        assert_eq!(
+            summary.at,
+            Some("2026-12-01T10:07:00Z".parse().expect("time"))
+        );
+    }
+
+    #[test]
+    fn a_refusal_without_a_status_code_reads_a_null_code() {
+        let summary = summary_of(
+            true,
+            &[report(
+                "a",
+                TrunkState::Failed,
+                None,
+                "2026-12-01T10:00:00Z",
+            )],
+        );
+        assert_eq!(summary.state, RegistrationStatus::Refused);
+        assert_eq!(summary.code, None);
     }
 }

@@ -12,6 +12,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   (scope `trunks:write`) takes `{"presented_number": "+15550140"}`, or null for the carrier's choice, and is the
   console's own write: a number the trunk does not hold among its own is refused 422. The trunk reads it as
   `presented_number`. No migration.
+- **An operator token can read whether a trunk is registered.** `GET /operator/organisations/{id}/trunks` and
+  `.../trunks/{trunk_id}` (scope `trunks:read`) carry a read-only `registration`:
+  `{"state": "registered" | "registering" | "refused" | "not_registering", "code", "at"}`, aggregated over the
+  running nodes (one node holding it outweighs another that was refused), so a wrong carrier password shows up as
+  `refused` with the carrier's code. No migration.
 - **A voice bot can answer the prepare step with a number, and the flow dials it.** `{"dial": "+15550142"}` in the
   ready post leaves a Prepare bot block by its new optional port `dial`, or by `dial_record` when the bot also sends
   `"record": true` (by `dial` when only that is connected). The number is in the variable `prepared.number`, and a

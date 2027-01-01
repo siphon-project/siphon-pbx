@@ -140,7 +140,9 @@ trunk name in a path (`Main carrier` is `Main%20carrier`).
   "registration_user": null,
   "max_concurrent_calls": 30,
   "max_calls_per_second": null,
-  "calls_up": 4
+  "calls_up": 4,
+  "presented_number": null,
+  "registration": { "state": "refused", "code": 403, "at": "2026-11-20T09:05:00Z" }
 }
 ```
 
@@ -148,6 +150,22 @@ trunk name in a path (`Main carrier` is `Main%20carrier`).
 `handoff_node` and `calls_up` are the server's: they are read, never written. `calls_up` is the calls the trunk
 carries now, across every node, as its limits count them; it is null for a trunk with no limit, which counts
 nothing.
+
+**`registration` says whether the carrier accepts the trunk's registration.** It is read-only and is in the two
+`GET`s below (scope `trunks:read`) and nowhere else: not in a `PUT`'s answer, and not something a body sets. It is
+`{"state", "code", "at"}`, aggregated over the nodes that are running and have reported:
+
+| `state` | When | `code` | `at` |
+| --- | --- | --- | --- |
+| `registered` | at least one node holds the registration | null | the latest such report |
+| `refused` | none holds it and at least one node's attempt failed | the SIP status of the most recent failure, null when the carrier gave no answer | that report |
+| `registering` | the trunk registers and none holds it and none failed: nothing reported yet, or a node that reports it unregistered and is about to register | null | the latest report, null when there is none |
+| `not_registering` | the trunk does not register (`registers` is false) | null | null |
+
+So one node holding the registration outweighs another that was refused, and a refusal outweighs a node that has
+not got as far. A node that has stopped running is not read. `refused` is what a wrong password looks like:
+the write succeeds and the carrier answers `401` or `403` afterwards, usually within seconds. There is no webhook
+for a change; read it again.
 
 ### The trunk, as it is written
 

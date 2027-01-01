@@ -40248,7 +40248,16 @@ async fn an_operator_token_sets_trunks_by_name_twice_without_a_duplicate_and_rea
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
     assert_eq!(listed.cache_control.as_deref(), Some("no-store"));
     assert_eq!(listed.body.as_array().expect("trunks").len(), 1);
-    assert_eq!(listed.body, office.get("/api/v1/trunks").await.body);
+    // The organisation's own list, and the operator's with the registration it adds.
+    let mut without_registration = listed.body.clone();
+    for entry in without_registration.as_array_mut().expect("trunks") {
+        assert_eq!(entry["registration"]["state"], "not_registering");
+        entry.as_object_mut().expect("trunk").remove("registration");
+    }
+    assert_eq!(
+        without_registration,
+        office.get("/api/v1/trunks").await.body
+    );
     let one = operator
         .as_a_program(
             "GET",
@@ -40258,7 +40267,13 @@ async fn an_operator_token_sets_trunks_by_name_twice_without_a_duplicate_and_rea
         )
         .await;
     assert_eq!(one.status, StatusCode::OK, "{}", one.body);
-    assert_eq!(one.body, again.body);
+    let mut one_without_registration = one.body.clone();
+    assert_eq!(one.body["registration"]["state"], "not_registering");
+    one_without_registration
+        .as_object_mut()
+        .expect("trunk")
+        .remove("registration");
+    assert_eq!(one_without_registration, again.body);
 
     // Each scope opens only its own routes.
     let read_with_the_writer = operator
@@ -59576,5 +59591,133 @@ async fn an_operator_token_sets_a_trunks_presented_number_only_to_a_number_the_t
         .await;
     assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
     assert_eq!(cleared.body["presented_number"], Value::Null);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_reads_each_trunks_registration_aggregated_over_the_live_nodes() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (reader, _) = operator_token(&mut operator, "Trunk reader", &["trunks:read"]).await;
+    let (writer, _) = operator_token(&mut operator, "Trunk writer", &["trunks:write"]).await;
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            registering_trunk("Carrier", Some("s3cret")),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let registering = created.body["id"].as_str().expect("id").to_owned();
+    let plain = operator
+        .as_a_program(
+            "PUT",
+            &trunk_by_name(&id, "Plain"),
+            &writer,
+            Some(address_trunk("Plain", &["198.51.100.0/24"])),
+        )
+        .await;
+    assert_eq!(plain.status, StatusCode::CREATED, "{}", plain.body);
+    let plain_id = plain.body["id"].as_str().expect("id").to_owned();
+    let registration_of = |listed: &Reply, trunk: &str| -> Value {
+        listed
+            .body
+            .as_array()
+            .expect("trunks")
+            .iter()
+            .find(|entry| entry["id"] == trunk)
+            .expect("the trunk is listed")["registration"]
+            .clone()
+    };
+
+    // Nothing reported: the trunk that registers is registering, with no time; the one that does not is not.
+    let listed = operator
+        .as_a_program("GET", &trunks_path(&id), &reader, None)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(
+        registration_of(&listed, &registering),
+        json!({ "state": "registering", "code": null, "at": null })
+    );
+    assert_eq!(
+        registration_of(&listed, &plain_id),
+        json!({ "state": "not_registering", "code": null, "at": null })
+    );
+
+    let tenant = tenant_of(&test, "office.test").await;
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-c", "127.0.0.2").await;
+    let connection = test.database.get().await.expect("connection");
+    let report = |node: &'static str, state: &'static str, status: Option<i32>| {
+        let connection = &connection;
+        let (tenant, registering) = (tenant.clone(), registering.clone());
+        async move {
+            connection
+                .execute(
+                    "INSERT INTO trunk_registrations
+                        (tenant_id, trunk_id, node_id, state, expires_at, failure_count, status_code)
+                     VALUES ($1::text::uuid, $2::text::uuid, $3, $4,
+                             CASE WHEN $4 = 'registered' THEN now() + interval '30 minutes' END, 1, $5)
+                     ON CONFLICT (tenant_id, trunk_id, node_id) DO UPDATE
+                        SET state = $4, status_code = $5, updated_at = now()",
+                    &[&tenant.as_str(), &registering, &node, &state, &status],
+                )
+                .await
+                .expect("report");
+        }
+    };
+
+    // One node refused it: refused, with the carrier's code and a time.
+    report("node-a", "failed", Some(403)).await;
+    let refused = operator
+        .as_a_program("GET", &trunks_path(&id), &reader, None)
+        .await;
+    let registration = registration_of(&refused, &registering);
+    assert_eq!(registration["state"], "refused");
+    assert_eq!(registration["code"], 403);
+    assert!(registration["at"].is_string(), "{registration}");
+    assert_eq!(
+        registration.as_object().expect("object").len(),
+        3,
+        "{registration}"
+    );
+
+    // Another node holds it: registered outweighs the refusal, and the code is gone.
+    report("node-c", "registered", None).await;
+    let held = operator
+        .as_a_program("GET", &trunks_path(&id), &reader, None)
+        .await;
+    let registration = registration_of(&held, &registering);
+    assert_eq!(registration["state"], "registered");
+    assert_eq!(registration["code"], Value::Null);
+    assert!(registration["at"].is_string(), "{registration}");
+    // The single-trunk read answers the same.
+    let one = operator
+        .as_a_program(
+            "GET",
+            &format!("{}/{registering}", trunks_path(&id)),
+            &reader,
+            None,
+        )
+        .await;
+    assert_eq!(one.body["registration"]["state"], "registered");
+
+    // The node that holds it stops beating: what it reported goes with it, and the refusal is read again.
+    connection
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '1 hour' WHERE node_id = 'node-c'",
+            &[],
+        )
+        .await
+        .expect("node gone");
+    let again = operator
+        .as_a_program("GET", &trunks_path(&id), &reader, None)
+        .await;
+    assert_eq!(registration_of(&again, &registering)["state"], "refused");
+    assert_eq!(
+        registration_of(&again, &plain_id)["state"],
+        "not_registering"
+    );
     test.finish().await.expect("cleanup");
 }
