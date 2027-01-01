@@ -217,6 +217,21 @@ pub async fn sync_once(database: &Database, admin: &SipAdmin, flushed: Flushed) 
             }
         }
     }
+    // A SIP domain no organisation holds any more takes every binding under it, for the same reason.
+    for realm in withdrawn_realms(&pending) {
+        match admin.drop_realm_bindings(&realm).await {
+            Ok(_) => {}
+            Err(error) => {
+                return (
+                    flushed,
+                    Pass::Failed {
+                        reason: format!("dropping the bindings under {realm}: {error}"),
+                        through: Some(pending.generation),
+                    },
+                );
+            }
+        }
+    }
     // A device credential that was revoked or expired takes the bindings it registered with it, whatever
     // address of record they are under, and leaves the extension's other devices' alone. After the flush, for
     // the reason above. Nothing bound is a 404 from siphon-sip, which the client reads as success.
@@ -280,6 +295,20 @@ pub fn withdrawn(pending: &Pending) -> BTreeSet<(String, String)> {
         .iter()
         .filter(|changed| changed.drops_registration)
         .filter_map(|changed| Some((changed.realm.clone(), changed.username.clone()?)))
+        .collect()
+}
+
+/// The SIP domains no organisation holds any more in `pending`: every binding under each is removed from
+/// every node's siphon-sip. Empty for a pass that cannot say what changed, as [`withdrawn`] is.
+pub fn withdrawn_realms(pending: &Pending) -> BTreeSet<String> {
+    if !pending.complete {
+        return BTreeSet::new();
+    }
+    pending
+        .changes
+        .iter()
+        .filter(|changed| changed.drops_registration && changed.username.is_none())
+        .map(|changed| changed.realm.clone())
         .collect()
 }
 
@@ -498,6 +527,27 @@ mod tests {
         );
         // A node that cannot say what changed names none, which is what it does not guess.
         assert!(withdrawn(&pending(false, changes)).is_empty());
+    }
+
+    #[test]
+    fn only_a_withdrawn_realm_names_every_binding_under_it_to_drop() {
+        let mut gone = realm("old.test");
+        gone.drops_registration = true;
+        // A user whose registration was switched off drops by address of record, the other set; a realm
+        // that is only flushed (its credentials cached) drops nothing.
+        let mut off = user("a.test", "201");
+        off.drops_registration = true;
+        let changes = vec![gone, off, realm("new.test"), user("a.test", "202")];
+        assert_eq!(
+            withdrawn_realms(&pending(true, changes.clone())),
+            BTreeSet::from(["old.test".to_owned()])
+        );
+        assert_eq!(
+            withdrawn(&pending(true, changes.clone())),
+            BTreeSet::from([("a.test".to_owned(), "201".to_owned())])
+        );
+        // A node that cannot say what changed names none, as for the other sets.
+        assert!(withdrawn_realms(&pending(false, changes)).is_empty());
     }
 
     #[test]

@@ -255,12 +255,20 @@ async fn set_sip_domain_in(
                 next.unwrap_or_default()
             )
         }))?;
-    // Every credential of the realm it had stops being served, and any of the realm it has now may have
-    // been cached while another organisation held that domain.
-    for realm in [previous.as_deref(), next].into_iter().flatten() {
+    // Every credential of the realm it had stops being served, and so does every binding under it: another
+    // organisation may take that domain next. Any credential of the realm it has now may have been cached
+    // while another organisation held that domain.
+    if let Some(previous) = previous.as_deref() {
         crate::credential_changes::record(
             transaction,
-            crate::credential_changes::Change::Realm(realm),
+            crate::credential_changes::Change::RealmWithdrawn(previous),
+        )
+        .await?;
+    }
+    if let Some(next) = next {
+        crate::credential_changes::record(
+            transaction,
+            crate::credential_changes::Change::Realm(next),
         )
         .await?;
     }
@@ -1036,11 +1044,12 @@ pub async fn delete(
             &[&id.as_str()],
         )
         .await?;
-    // Its credentials went with it, and siphon-sip may still hold any of them cached.
+    // Its credentials went with it, and siphon-sip may still hold any of them cached, and bindings under its
+    // domain, which an organisation created later with that domain would otherwise be rung at.
     if let Some(realm) = row.get::<_, Option<String>>(9) {
         crate::credential_changes::record(
             &transaction,
-            crate::credential_changes::Change::Realm(&realm),
+            crate::credential_changes::Change::RealmWithdrawn(&realm),
         )
         .await?;
     }

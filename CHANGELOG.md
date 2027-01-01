@@ -55,6 +55,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **Deleting an extension disconnects its phone.** The phone's registration stayed in siphon-sip until it lapsed,
+  so an extension created later with the same number was rung at the old phone, and the old phone's connection
+  could place calls as the new extension. Deleting an extension now drops its bindings on every node and its
+  registration rows, and deleting an organisation or moving it to another SIP domain drops every binding under
+  the domain it gave up.
 - **A phone that took a call through a voice bot's warm transfer can now transfer it.** Its REFER arrives on the
   consult's call, which nothing answered, so siphon-sip declined it `603 Decline` at its decision deadline with no
   cause. Once the caller is joined, a transfer to an extension or to a number the outbound flow places is carried
