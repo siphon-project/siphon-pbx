@@ -894,8 +894,11 @@ impl SipAdmin {
         username: &str,
         realm: &str,
     ) -> Result<Vec<String>, SipAdminError> {
-        self.drop_bindings_where(|user, domain| user == username && domain == realm)
-            .await
+        self.drop_bindings_where(
+            |user, domain| user == username && domain == realm,
+            "dropped the binding of an extension whose registration was switched off, or that was deleted",
+        )
+        .await
     }
 
     /// Remove every binding this siphon-sip holds under `realm`, whichever user registered it. Returns the
@@ -904,13 +907,19 @@ impl SipAdmin {
     /// This is how a SIP domain no organisation holds any more (deleted, or moved to another domain) stops
     /// reaching its phones at once, before another organisation can take the domain and be rung at them.
     pub async fn drop_realm_bindings(&self, realm: &str) -> Result<Vec<String>, SipAdminError> {
-        self.drop_bindings_where(|_, domain| domain == realm).await
+        self.drop_bindings_where(
+            |_, domain| domain == realm,
+            "dropped a binding under a SIP domain no organisation holds any more",
+        )
+        .await
     }
 
-    /// Drop each address of record the registration list prints whose user and domain `held` accepts, once.
+    /// Drop each address of record the registration list prints whose user and domain `held` accepts, once,
+    /// saying `why` for each. The wording is what operators and the telephony e2e read in the log.
     async fn drop_bindings_where(
         &self,
         held: impl Fn(&str, &str) -> bool,
+        why: &str,
     ) -> Result<Vec<String>, SipAdminError> {
         let mut dropped: Vec<String> = Vec::new();
         for binding in self.registrations().await? {
@@ -921,7 +930,7 @@ impl SipAdmin {
             }
             self.send_expecting_ok(AdminRequest::DropRegistration(binding.aor.clone()))
                 .await?;
-            tracing::info!(aor = %binding.aor, "dropped a binding that is no longer any extension's");
+            tracing::info!(aor = %binding.aor, "{why}");
             dropped.push(binding.aor);
         }
         Ok(dropped)
