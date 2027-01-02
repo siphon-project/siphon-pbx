@@ -1068,6 +1068,7 @@ mod tests {
                 trunk: None,
                 destinations: Vec::new(),
                 any_number: false,
+                before: Vec::new(),
             }),
             ..brief()
         }

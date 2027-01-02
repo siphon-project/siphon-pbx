@@ -276,7 +276,14 @@ impl Calling<'_> {
             }
         };
         let context = match self
-            .bot_context(reached.context, &bot, None, services, tenant)
+            .bot_context(
+                reached.context,
+                &bot,
+                None,
+                executor.trace(),
+                services,
+                tenant,
+            )
             .await
         {
             Ok(context) => context,

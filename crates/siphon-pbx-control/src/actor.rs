@@ -3427,13 +3427,15 @@ impl Calling<'_> {
     /// **The one place a call's context is built**, for a voice bot, for the consult of a warm transfer and for
     /// a remote announcement, so what each level carries cannot come to differ between them. `transfer` says
     /// which of the organisation's transfer destinations go with it: the voice block's own subset, or none for
-    /// something that cannot transfer anybody.
+    /// something that cannot transfer anybody. `before` is what the call went through before it reached
+    /// what is being told (see [`call_context::before_the_bot`]): only a voice bot has it, and only at `full`.
     async fn call_context_at(
         &self,
         level: BotContext,
         transfer: impl FnOnce(
             siphon_pbx_core::transfer_destinations::TransferBrief,
         ) -> siphon_pbx_core::transfer_destinations::TransferBrief,
+        before: Vec<call_context::BeforeStep>,
         services: &Services,
         tenant: &TenantId,
     ) -> Result<Option<call_context::CallContext>, siphon_pbx_core::Error> {
@@ -3451,7 +3453,12 @@ impl Calling<'_> {
             .context_sources(tenant, trunk_source, services.clock.now())
             .await?;
         sources.transfer = transfer(sources.transfer);
-        Ok(call_context::build(level, &self.call_facts, sources))
+        Ok(call_context::build_after(
+            level,
+            &self.call_facts,
+            sources,
+            before,
+        ))
     }
 
     fn trunk_source(&self) -> Option<std::net::IpAddr> {
@@ -7690,6 +7697,7 @@ impl Calling<'_> {
                 reached.context,
                 &bot,
                 destinations.as_deref(),
+                executor.trace(),
                 services,
                 tenant,
             )
@@ -7939,13 +7947,18 @@ impl Calling<'_> {
         level: BotContext,
         bot: &VoiceBotId,
         destinations: Option<&[TransferDestinationName]>,
+        trace: &[siphon_pbx_flow::executor::TraceEntry],
         services: &Services,
         tenant: &TenantId,
     ) -> Result<Option<siphon_pbx_core::call_context::CallContext>, String> {
+        // What the call went through before the bot is read from the call's own path, the source the call
+        // history answers from, so the bot and the history cannot disagree about it.
+        let before = call_context::before_the_bot(&siphon_pbx_flow::path::steps_of(trace));
         match self
             .call_context_at(
                 level,
                 |transfer| transfer.narrowed(destinations),
+                before,
                 services,
                 tenant,
             )
@@ -8046,7 +8059,14 @@ impl Calling<'_> {
         // The context at the bot's own level, with every transfer destination: the Voice bot block that
         // takes the call narrows it to its own subset when it brings its brief.
         let context = match self
-            .bot_context(reached.context, &bot, None, services, tenant)
+            .bot_context(
+                reached.context,
+                &bot,
+                None,
+                executor.trace(),
+                services,
+                tenant,
+            )
             .await
         {
             Ok(context) => context,
@@ -8544,7 +8564,14 @@ impl Calling<'_> {
             }
         };
         let context = match self
-            .bot_context(reached.context, bot, None, services, tenant)
+            .bot_context(
+                reached.context,
+                bot,
+                None,
+                executor.trace(),
+                services,
+                tenant,
+            )
             .await
         {
             Ok(context) => context,
@@ -8809,7 +8836,13 @@ impl Calling<'_> {
         }
         // An endpoint can place no call anywhere, so none of the organisation's transfer destinations go with it.
         let context = match self
-            .call_context_at(reached.context, |_| Default::default(), services, tenant)
+            .call_context_at(
+                reached.context,
+                |_| Default::default(),
+                Vec::new(),
+                services,
+                tenant,
+            )
             .await
         {
             Ok(context) => context,
@@ -9432,7 +9465,13 @@ impl Calling<'_> {
         // The caller's facts, as the bot's own setting allows, with nothing of where else a call may go: a
         // consult is a question, and its bot may not transfer anyone (the session refuses it as well).
         let context = match self
-            .call_context_at(reached.context, |_| Default::default(), services, tenant)
+            .call_context_at(
+                reached.context,
+                |_| Default::default(),
+                Vec::new(),
+                services,
+                tenant,
+            )
             .await
         {
             Ok(context) => context,
@@ -27752,6 +27791,62 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_prepare_request_carries_what_the_call_went_through_before_the_bot_as_the_brief_does()
+     {
+        let mut flow = prepare_bot_flow();
+        flow.edges.retain(|edge| edge.from.as_str() != "inbound");
+        flow.edges.push(edge("inbound", port::NEXT, "desk"));
+        flow.edges.push(edge("desk", port::NO_ANSWER, "prepare"));
+        flow.nodes.push(node(
+            "desk",
+            Block::RingExtension(RingExtension {
+                extension: ExtensionId::from("201"),
+                timeout_secs: 20,
+            }),
+        ));
+        let prepared_at = |context| {
+            let flow = flow.clone();
+            async move {
+                run_call(
+                    Lookup::Live(flow),
+                    handover(Some(NUMBER)),
+                    Plan {
+                        ring: Some(RingResult::NoAnswer),
+                        bot_context: context,
+                        ..bot_ready_after_200_ms(None)
+                    },
+                    FakeHistory::default(),
+                )
+                .await
+            }
+        };
+        let told_full = prepared_at(BotContext::Full).await;
+        let [told] = told_full.prepares.as_slice() else {
+            panic!("expected one prepare, got {:?}", told_full.prepares);
+        };
+        let before = &told.context.as_ref().expect("a full context").before;
+        assert_eq!(before.len(), 1, "{before:?}");
+        assert_eq!(
+            (
+                before[0].kind,
+                before[0].extension.as_deref(),
+                before[0].outcome.as_str()
+            ),
+            (
+                siphon_pbx_flow::path::StepKind::Extension,
+                Some("201"),
+                "no_answer"
+            )
+        );
+        // Not at `organisation`: the same call, the same bot, told whose call it is and not what it did.
+        let told_organisation = prepared_at(BotContext::Organisation).await;
+        let [told] = told_organisation.prepares.as_slice() else {
+            panic!("expected one prepare, got {:?}", told_organisation.prepares);
+        };
+        assert!(told.context.as_ref().expect("a context").before.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_already_answered_call_is_prepared_with_no_ring() {
         // The control for the test above: the same block, the same bot, but the caller was answered by a
         // greeting first. It is still prepared and still leaves by `ready`; it just has no ringing to give.
@@ -28669,6 +28764,143 @@ pub(crate) mod tests {
         );
         assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::HungUp));
         assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// The spoken menu, reached from the inbound by `first` instead, whose ports in `leading_to_the_menu`
+    /// all go to it: what a call that went through something before the bot looks like.
+    fn a_step_then_the_spoken_menu(first: Node, leading_to_the_menu: &[&str]) -> Flow {
+        let mut flow = spoken_menu_flow();
+        flow.edges.retain(|edge| edge.from.as_str() != "inbound");
+        let id = first.id.as_str().to_owned();
+        flow.edges.push(edge("inbound", port::NEXT, &id));
+        for leaving in leading_to_the_menu {
+            flow.edges.push(edge(&id, leaving, "ask"));
+        }
+        flow.nodes.push(first);
+        flow
+    }
+
+    /// The `before` the bot of a finished call was told, with each step's seconds taken out (the test clock
+    /// decides them) after saying each is a whole number.
+    fn the_steps_before(finished: &Finished) -> Option<Vec<serde_json::Value>> {
+        let mut steps = the_context(finished).get("before")?.as_array()?.clone();
+        for step in &mut steps {
+            let object = step.as_object_mut().expect("a step is an object");
+            assert!(
+                object.remove("secs").is_some_and(|secs| secs.is_u64()),
+                "{object:?}"
+            );
+        }
+        Some(steps)
+    }
+
+    fn an_unanswered_ring_then_the_menu() -> Flow {
+        a_step_then_the_spoken_menu(
+            node(
+                "desk",
+                Block::RingExtension(RingExtension {
+                    extension: ExtensionId::from("201"),
+                    timeout_secs: 20,
+                }),
+            ),
+            &[port::NO_ANSWER],
+        )
+    }
+
+    async fn a_call_to_a_bot_told(context: BotContext, flow: Flow, plan: Plan) -> Finished {
+        run_call_with(
+            FakeResolver::new(Lookup::Live(flow)),
+            handover(Some(NUMBER)),
+            Plan {
+                bot_context: context,
+                ..plan
+            },
+            FakeHistory::default(),
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_set_to_full_is_told_the_extension_that_rang_with_no_answer_before_it() {
+        let finished = a_call_to_a_bot_told(
+            BotContext::Full,
+            an_unanswered_ring_then_the_menu(),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..bot_reporting("sales")
+            },
+        )
+        .await;
+        assert_eq!(
+            the_steps_before(&finished),
+            Some(vec![serde_json::json!(
+                { "kind": "extension", "extension": "201", "outcome": "no_answer" }
+            )]),
+            "{:?}",
+            the_context(&finished)
+        );
+        assert_eq!(finished.path(), ["inbound", "desk", "ask", "end-sales"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_set_to_full_is_told_the_queue_the_caller_left_by_the_failover_before_it() {
+        let flow = a_step_then_the_spoken_menu(
+            node(
+                "line",
+                Block::Queue(siphon_pbx_flow::model::QueueBlock {
+                    queue: siphon_pbx_flow::ids::QueueId::from(QUEUE),
+                    breakout_key: None,
+                }),
+            ),
+            &[port::FAILOVER],
+        );
+        let finished = a_call_to_a_bot_told(
+            BotContext::Full,
+            flow,
+            Plan {
+                queue_members_away: QUEUE_AGENTS.to_vec(),
+                ..bot_reporting("sales")
+            },
+        )
+        .await;
+        assert_eq!(
+            the_steps_before(&finished),
+            Some(vec![
+                serde_json::json!({ "kind": "queue", "name": "Sales", "outcome": "failover" })
+            ]),
+            "{:?}",
+            the_context(&finished)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_is_told_nothing_of_what_came_before_it_when_nothing_did() {
+        let finished = a_carrier_call_to_a_bot_told(BotContext::Full, handover(Some(NUMBER))).await;
+        // The control: the same call is told everything else a full context has.
+        assert!(the_context(&finished).get("caller").is_some());
+        assert_eq!(the_steps_before(&finished), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_not_set_to_full_is_not_told_what_came_before_it() {
+        let told = |context| async move {
+            a_call_to_a_bot_told(
+                context,
+                an_unanswered_ring_then_the_menu(),
+                Plan {
+                    ring: Some(RingResult::NoAnswer),
+                    ..bot_reporting("sales")
+                },
+            )
+            .await
+        };
+        // The positive control: the very same call, told at full, is told the ring.
+        assert!(the_steps_before(&told(BotContext::Full).await).is_some());
+        let organisation = told(BotContext::Organisation).await;
+        assert!(the_context(&organisation).get("organisation").is_some());
+        assert_eq!(the_steps_before(&organisation), None);
+        let none = told(BotContext::None).await;
+        assert_eq!(none.briefs[0].context, None);
     }
 
     /// A carrier delivering to a registering trunk's contact writes the registration's username as the

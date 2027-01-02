@@ -14235,6 +14235,7 @@ fn a_full_context(
             ],
         }],
         any_number: false,
+        before: Vec::new(),
     }
 }
 
@@ -16628,6 +16629,48 @@ async fn a_transfer_whose_call_goes_away_is_answered_failed_at_once() {
 /// emits. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
 #[tokio::test]
 async fn a_brief_with_a_full_context_is_the_shape_published_for_bot_authors() {
+    a_full_brief_pinned_to("voice-brief.fixture.json", |office_id| {
+        a_full_context(office_id, Some("CUST-0042"))
+    })
+    .await;
+}
+
+/// The same brief for a call that rang an extension nobody answered and waited in a queue before it reached
+/// the bot, pinned to `deploy/e2e/voice-brief-before.fixture.json`: `context.before`, oldest first, each
+/// step by kind, extension, name, outcome and seconds, which is absent from the brief above because nothing
+/// came before that call's bot. The live run checks the brief a real call handed the stub against the same
+/// file. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn a_brief_for_a_call_that_went_through_steps_first_is_the_shape_published_for_bot_authors() {
+    use siphon_pbx_core::call_context::BeforeStep;
+    use siphon_pbx_flow::path::StepKind;
+    a_full_brief_pinned_to("voice-brief-before.fixture.json", |office_id| {
+        let mut context = a_full_context(office_id, Some("CUST-0042"));
+        context.before = vec![
+            BeforeStep {
+                kind: StepKind::Extension,
+                extension: Some("201".to_owned()),
+                name: Some("Reception".to_owned()),
+                outcome: "no_answer".to_owned(),
+                secs: 20,
+            },
+            BeforeStep {
+                kind: StepKind::Queue,
+                extension: None,
+                name: Some("Support".to_owned()),
+                outcome: "failover".to_owned(),
+                secs: 45,
+            },
+        ];
+        context
+    })
+    .await;
+}
+
+async fn a_full_brief_pinned_to(
+    fixture: &str,
+    context: impl FnOnce(&str) -> siphon_pbx_core::call_context::CallContext,
+) {
     let test = TestDatabase::migrated().await.expect("test database");
     let (mut operator, mut office) = onboard(&test).await;
     let office_id = organisation_id(&mut operator, "office.test").await;
@@ -16650,7 +16693,7 @@ async fn a_brief_with_a_full_context_is_the_shape_published_for_bot_authors() {
         "00000000000000a1",
         &office_id,
         &bot_id,
-        a_full_context(&office_id, Some("CUST-0042")),
+        context(&office_id),
     )
     .await;
     let read = office
@@ -16673,14 +16716,15 @@ async fn a_brief_with_a_full_context_is_the_shape_published_for_bot_authors() {
     brief["context"]["organisation"]["id"] = json!("00000000-0000-4000-8000-00000000000a");
     let expected = format!("{}\n", serde_json::to_string_pretty(&brief).expect("json"));
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../deploy/e2e/voice-brief.fixture.json");
+        .join("../../deploy/e2e/")
+        .join(fixture);
     if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
         std::fs::write(&path, &expected).expect("write fixture");
     }
     let actual = std::fs::read_to_string(&path).unwrap_or_default();
     assert!(
         actual == expected,
-        "deploy/e2e/voice-brief.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+        "deploy/e2e/{fixture} is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
     );
     test.finish().await.expect("cleanup");
 }
