@@ -1570,10 +1570,21 @@ pub async fn delete(
     if deleted == 0 {
         return Err(Error::NotFound("extension"));
     }
-    // Its credential went with it, and siphon-sip may still hold it cached.
+    // What its phones registered goes with it. The rows are keyed by number, not tied to the extension, so
+    // left here they would name an extension created later with the same number as the caller of the old
+    // phone's connection, and it could place calls as that extension.
+    transaction
+        .execute(
+            "DELETE FROM extension_registrations WHERE tenant_id = $1::text::uuid AND number = $2",
+            &[&tenant.as_str(), &number.as_str()],
+        )
+        .await?;
+    // Its credential went with it, and siphon-sip may still hold it cached; and every node removes the
+    // bindings its siphon-sip holds for the number, or an extension created later with that number would be
+    // rung at the old phone until its binding lapsed.
     crate::credential_changes::record(
         &transaction,
-        crate::credential_changes::Change::Extension {
+        crate::credential_changes::Change::RegistrationWithdrawn {
             tenant,
             number: number.as_str(),
         },

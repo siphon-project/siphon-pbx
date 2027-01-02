@@ -894,16 +894,43 @@ impl SipAdmin {
         username: &str,
         realm: &str,
     ) -> Result<Vec<String>, SipAdminError> {
+        self.drop_bindings_where(
+            |user, domain| user == username && domain == realm,
+            "dropped the binding of an extension whose registration was switched off, or that was deleted",
+        )
+        .await
+    }
+
+    /// Remove every binding this siphon-sip holds under `realm`, whichever user registered it. Returns the
+    /// addresses of record it dropped.
+    ///
+    /// This is how a SIP domain no organisation holds any more (deleted, or moved to another domain) stops
+    /// reaching its phones at once, before another organisation can take the domain and be rung at them.
+    pub async fn drop_realm_bindings(&self, realm: &str) -> Result<Vec<String>, SipAdminError> {
+        self.drop_bindings_where(
+            |_, domain| domain == realm,
+            "dropped a binding under a SIP domain no organisation holds any more",
+        )
+        .await
+    }
+
+    /// Drop each address of record the registration list prints whose user and domain `held` accepts, once,
+    /// saying `why` for each. The wording is what operators and the telephony e2e read in the log.
+    async fn drop_bindings_where(
+        &self,
+        held: impl Fn(&str, &str) -> bool,
+        why: &str,
+    ) -> Result<Vec<String>, SipAdminError> {
         let mut dropped: Vec<String> = Vec::new();
         for binding in self.registrations().await? {
             let held_for_it = crate::registrations::parse_aor(&binding.aor)
-                .is_some_and(|(user, domain)| user == username && domain.as_str() == realm);
+                .is_some_and(|(user, domain)| held(&user, domain.as_str()));
             if !held_for_it || dropped.contains(&binding.aor) {
                 continue;
             }
             self.send_expecting_ok(AdminRequest::DropRegistration(binding.aor.clone()))
                 .await?;
-            tracing::info!(aor = %binding.aor, "dropped the binding of an extension whose registration was switched off");
+            tracing::info!(aor = %binding.aor, "{why}");
             dropped.push(binding.aor);
         }
         Ok(dropped)
@@ -1499,6 +1526,57 @@ mod tests {
         assert!(
             admin
                 .drop_extension_bindings("201", "office.example.com")
+                .await
+                .expect("the drop")
+                .is_empty()
+        );
+        assert_eq!(heads.lock().expect("heads").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn every_binding_under_a_withdrawn_realm_is_dropped_and_no_other() {
+        // Two users of the realm (one on TLS, whose key carries the port) go; the same user in another
+        // realm stays, by the strings the list printed.
+        let (base_url, heads) = serving(vec![
+            (
+                200,
+                r#"[{"aor":"sip:201@old.example.com"},
+                    {"aor":"sip:202@old.example.com:5061"},
+                    {"aor":"sip:201@other.example.com"}]"#,
+            ),
+            (200, r#"{"status":"ok"}"#),
+            (200, r#"{"status":"ok"}"#),
+        ]);
+        let admin = SipAdmin::new(&base_url, "s3cret").expect("a client");
+        let dropped = admin
+            .drop_realm_bindings("old.example.com")
+            .await
+            .expect("the drop");
+        assert_eq!(
+            dropped,
+            vec![
+                "sip:201@old.example.com".to_owned(),
+                "sip:202@old.example.com:5061".to_owned()
+            ]
+        );
+        let heads = heads.lock().expect("the recorded heads").clone();
+        assert_eq!(heads.len(), 3, "{heads:?}");
+        assert!(
+            heads[1]
+                .starts_with("DELETE /admin/registrations/sip%3A201%40old.example.com HTTP/1.1")
+        );
+        assert!(
+            heads[2].contains("202%40old.example.com%3A5061"),
+            "{}",
+            heads[2]
+        );
+
+        // The positive control: a realm nothing registered under drops nothing and sends no DELETE.
+        let (base_url, heads) = serving(vec![(200, r#"[{"aor":"sip:201@other.example.com"}]"#)]);
+        let admin = SipAdmin::new(&base_url, "s3cret").expect("a client");
+        assert!(
+            admin
+                .drop_realm_bindings("old.example.com")
                 .await
                 .expect("the drop")
                 .is_empty()

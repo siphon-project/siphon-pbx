@@ -57563,3 +57563,146 @@ async fn a_cursor_is_expired_once_events_after_it_were_swept_and_not_before() {
     );
     test.finish().await.expect("cleanup");
 }
+
+/// Deleting an extension takes what its phone registered with it: the connection names nobody, every node
+/// is told to drop the bindings its siphon-sip holds for the number, and an extension created later with the
+/// same number is not named by the old phone's connection.
+///
+/// The positive controls: the connection names the extension before the delete, and the other extension's
+/// connection still names it after, so "names nobody" is the delete and not a lookup that never matches.
+#[tokio::test]
+async fn deleting_an_extension_drops_its_bindings_so_a_reused_number_is_not_the_old_phone() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let node = registering(&test, &tenant).await;
+    let create = |number: &'static str| NewExtension {
+        number: ExtensionId::from(number),
+        name: "Desk".to_owned(),
+        voicemail: false,
+    };
+    for number in ["271", "272"] {
+        extensions::create(database, by, &tenant, &create(number))
+            .await
+            .expect("extension");
+    }
+    let old_phone = "sip:198.51.100.71:47671;transport=tls";
+    let other_phone = "sip:198.51.100.72:47672;transport=tls";
+    for (aor, contact, source) in [
+        (
+            "sip:271@sip.office.test",
+            "sip:271@198.51.100.71:47671;transport=tls",
+            old_phone,
+        ),
+        (
+            "sip:272@sip.office.test",
+            "sip:272@198.51.100.72:47672;transport=tls",
+            other_phone,
+        ),
+    ] {
+        registrations::record_extension(
+            database,
+            &node,
+            &aor_bindings(aor, &[(contact, Some(source), 600)]),
+        )
+        .await
+        .expect("record");
+    }
+    assert_eq!(
+        registrations::extension_by_source(database, old_phone)
+            .await
+            .expect("lookup"),
+        Some((tenant.clone(), ExtensionId::from("271")))
+    );
+    let generation = credential_generation(&test).await;
+
+    extensions::delete(database, by, &tenant, &ExtensionId::from("271"))
+        .await
+        .expect("delete");
+    // Every node is told to drop the bindings, not only a cached hash.
+    let pending = siphon_pbx_core::credential_changes::since(database, Some(generation))
+        .await
+        .expect("changes");
+    assert!(
+        pending
+            .changes
+            .iter()
+            .any(|changed| changed.realm == "sip.office.test"
+                && changed.username.as_deref() == Some("271")
+                && changed.drops_registration),
+        "{:?}",
+        pending.changes
+    );
+    assert_eq!(
+        registrations::extension_by_source(database, old_phone)
+            .await
+            .expect("lookup"),
+        None
+    );
+    // The number comes back as a new extension: the old phone's connection is still nobody.
+    extensions::create(database, by, &tenant, &create("271"))
+        .await
+        .expect("the number again");
+    assert_eq!(
+        registrations::extension_by_source(database, old_phone)
+            .await
+            .expect("lookup"),
+        None,
+        "the deleted extension's phone places calls as the new one"
+    );
+    assert_eq!(
+        registrations::extension_by_source(database, other_phone)
+            .await
+            .expect("lookup"),
+        Some((tenant.clone(), ExtensionId::from("272")))
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A SIP domain no organisation holds any more, moved away from or deleted with its organisation, is told
+/// to every node as one whose bindings go, so an organisation that takes the domain next is not rung at the
+/// previous one's phones. The domain an organisation moves to is only flushed: that is the control.
+#[tokio::test]
+async fn a_sip_domain_given_up_drops_every_binding_under_it() {
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let leaving = tenants::create(database, &operator, &amsterdam("Leaving Office"), &a_plan())
+        .await
+        .expect("organisation");
+    let old = Hostname::parse("old.office.test").unwrap();
+    let new = Hostname::parse("new.office.test").unwrap();
+    tenants::set_sip_domain(database, &operator, &leaving, Some(&old))
+        .await
+        .expect("SIP domain");
+    let withdrawn_since = |generation| async move {
+        let pending = siphon_pbx_core::credential_changes::since(database, Some(generation))
+            .await
+            .expect("changes");
+        assert!(pending.complete);
+        siphon_pbx_core::system::credential_cache::withdrawn_realms(&pending)
+    };
+
+    let generation = credential_generation(&test).await;
+    tenants::set_sip_domain(database, &operator, &leaving, Some(&new))
+        .await
+        .expect("moved");
+    assert_eq!(
+        withdrawn_since(generation).await,
+        std::collections::BTreeSet::from(["old.office.test".to_owned()])
+    );
+
+    let generation = credential_generation(&test).await;
+    tenants::disable(database, &operator, &leaving)
+        .await
+        .expect("disabled");
+    tenants::delete(database, &operator, &leaving, 0)
+        .await
+        .expect("deleted");
+    assert_eq!(
+        withdrawn_since(generation).await,
+        std::collections::BTreeSet::from(["new.office.test".to_owned()])
+    );
+    test.finish().await.expect("cleanup");
+}

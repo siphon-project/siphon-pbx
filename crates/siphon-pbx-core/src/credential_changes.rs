@@ -19,7 +19,9 @@
 //!
 //! * a credential is issued or reset ([`crate::sip_credentials::issue`]): one user in the realm;
 //! * a credential is revoked ([`crate::sip_credentials::revoke`]): one user;
-//! * an extension is deleted, its credential with it ([`crate::extensions::delete`]): one user;
+//! * an extension is deleted, its credential with it ([`crate::extensions::delete`]): one user, recorded as a
+//!   change that also drops the bindings ([`Change::RegistrationWithdrawn`]), since a phone still bound under
+//!   the number would otherwise be rung for an extension created later with the same number;
 //! * a device credential (one of several an extension may have, each with a username of its own) is issued,
 //!   revoked or expires ([`crate::sip_credentials::issue_device`], [`crate::sip_credentials::revoke_device`]
 //!   and [`crate::sip_credentials::expire_devices`]): one user. A revoke or an expiry is recorded as a change that also
@@ -27,11 +29,14 @@
 //! * an extension is deleted, or its registration switched off, with device credentials: each of them, read now
 //!   ([`Change::DeviceCredentialsOfExtension`]);
 //! * an organisation's SIP domain changes ([`crate::tenants::set_sip_domain`], and creating one with a SIP
-//!   domain through [`crate::tenants::provision`]): every user of the realm it had and of the one it has;
+//!   domain through [`crate::tenants::provision`]): every user of the realm it had and of the one it has. The
+//!   realm it had also drops every binding under it ([`Change::RealmWithdrawn`]), so an organisation that takes
+//!   that domain later is not rung at the previous one's phones;
 //! * an extension's registration is switched on or off ([`crate::extensions::set_registration_allowed`]):
 //!   one user. Switching it off is recorded as a change that also drops the bindings
 //!   ([`Change::RegistrationWithdrawn`]);
-//! * an organisation is deleted, its credentials with it ([`crate::tenants::delete`]): its whole realm.
+//! * an organisation is deleted, its credentials with it ([`crate::tenants::delete`]): its whole realm, and
+//!   every binding under it ([`Change::RealmWithdrawn`]).
 //!
 //! An extension's number never changes (there is no such write), and disabling an organisation leaves
 //! the view as it was, so neither records anything.
@@ -90,6 +95,9 @@ pub enum Change<'a> {
     },
     /// Every credential in one realm.
     Realm(&'a str),
+    /// Every credential in one realm that no organisation holds any more: every node also removes every
+    /// binding its siphon-sip holds under it, so whoever takes the domain next is not rung at those phones.
+    RealmWithdrawn(&'a str),
     /// One Arnacon app identity is no longer bound, so every node ends the app sessions of it.
     AppIdentity(&'a str),
     /// The app identity one extension is bound to, if it has one: read now, so it is recorded before a
@@ -108,7 +116,8 @@ pub struct Changed {
     pub realm: String,
     /// `None` for the whole realm.
     pub username: Option<String>,
-    /// Whether the user's registration was switched off, so the bindings of it are removed as well.
+    /// Whether the user's registration was switched off, so the bindings of it are removed as well; for the
+    /// whole realm (`username` `None`), whether every binding under the realm is removed.
     pub drops_registration: bool,
     /// Whether the device credential `username` is gone, so the bindings it registered are removed as well.
     pub drops_credential_bindings: bool,
@@ -187,18 +196,8 @@ pub(crate) async fn record(transaction: &impl GenericClient, change: Change<'_>)
             )
             .await
             .map_err(Into::into),
-        Change::Realm(realm) => transaction
-            .execute(
-                "WITH bumped AS (
-                         UPDATE credential_generation SET generation = generation + 1
-                         RETURNING generation
-                     )
-                     INSERT INTO credential_changes (generation, realm, username)
-                     SELECT bumped.generation, $1, NULL FROM bumped",
-                &[&realm],
-            )
-            .await
-            .map_err(Into::into),
+        Change::Realm(realm) => record_realm(transaction, realm, false).await,
+        Change::RealmWithdrawn(realm) => record_realm(transaction, realm, true).await,
         Change::AppIdentity(identity) => transaction
             .execute(
                 "WITH bumped AS (
@@ -247,6 +246,25 @@ pub(crate) async fn record(transaction: &impl GenericClient, change: Change<'_>)
             .await
             .map_err(Into::into),
     }
+}
+
+async fn record_realm(
+    transaction: &impl GenericClient,
+    realm: &str,
+    drops_registration: bool,
+) -> Result<u64> {
+    transaction
+        .execute(
+            "WITH bumped AS (
+                 UPDATE credential_generation SET generation = generation + 1
+                 RETURNING generation
+             )
+             INSERT INTO credential_changes (generation, realm, username, drops_registration)
+             SELECT bumped.generation, $1, NULL, $2 FROM bumped",
+            &[&realm, &drops_registration],
+        )
+        .await
+        .map_err(Into::into)
 }
 
 async fn record_extension(

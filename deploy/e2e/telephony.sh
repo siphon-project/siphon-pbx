@@ -17205,8 +17205,8 @@ if step 1 "call history: a token with calls:history reads a call that rang an ex
 # What the route's own tests cannot say: the steps come from the real call actor on the real stack. The flow
 # rings an extension with no phone registered (its port is unavailable) and goes on to a queue whose one
 # member has no phone either, so the caller is held for the twenty seconds the scenario waits.
-# Numbers no step registers a phone on: "the highest plus N" can land on the number of an extension an earlier step
-# deleted, whose phone's registration outlives it, and the ring then reaches that phone and leaves by no_answer.
+# Numbers no step registers a phone on, so nothing another step left bound can answer for them and the ring leaves
+# by unavailable, not no_answer.
 history_agent_number=7951
 history_away_number=7952
 for history_number in "$history_agent_number" "$history_away_number"; do
@@ -17292,6 +17292,42 @@ office_status_for DELETE "/queues/$history_queue" >/dev/null
 for history_number in "$history_agent_number" "$history_away_number"; do
   office_status_for DELETE "/extensions/$history_number" >/dev/null
 done
+
+fi
+if step 1 "deleting an extension drops its phone's registration in siphon-sip, and a new extension with the same number is not bound to the old phone"; then
+# The phone registers with the extension's own credential (a device credential's bindings were already dropped by
+# the credential), so what goes here is the extension's own address of record. siphon-sip's list is read through
+# the operator route, not siphon-pbx's registration rows, which the delete clears itself: the binding in
+# siphon-sip is what a call to the number would ring.
+stale_number=7954
+stale_bound() {
+  operator_call GET /operator/system/registrations |
+    jq -r --arg number "$stale_number" '[.value[] | select(.aor | test("^sips?:" + $number + "@"))] | length'
+}
+api_call POST /extensions "$(jq -cn --arg number "$stale_number" \
+  '{number: $number, name: "Stale binding", voicemail: false}')" >/dev/null
+stale_password="$(api_call POST "/extensions/$stale_number/credential" | jq -r .password)"
+[ -n "$stale_password" ] && [ "$stale_password" != null ] || fail "no credential was issued for extension $stale_number"
+register_phone office.test "$stale_number" "$stale_password" 10s 5341 ||
+  fail "extension $stale_number could not register: $(tail -n 20 "$work/sipp-register-$stale_number-5341.log")"
+# The positive control: while the extension exists its binding is in siphon-sip's list.
+[ "$(stale_bound)" -ge 1 ] || fail "extension $stale_number's binding is not in siphon-sip's registration list"
+api_call DELETE "/extensions/$stale_number" >/dev/null || fail "extension $stale_number could not be deleted"
+stale_gone=""
+for _ in $(seq 60); do
+  [ "$(stale_bound)" = 0 ] && { stale_gone=1; break; }
+  sleep 0.5
+done
+[ -n "$stale_gone" ] || fail "siphon-sip still holds the binding of extension $stale_number 30 seconds after it was deleted"
+# The number again, as a new extension: nothing is bound to it, in siphon-sip or in siphon-pbx's own rows.
+api_call POST /extensions "$(jq -cn --arg number "$stale_number" \
+  '{number: $number, name: "Stale binding again", voicemail: false}')" >/dev/null
+[ "$(stale_bound)" = 0 ] || fail "the new extension $stale_number is bound to the deleted one's phone"
+api_call GET /extensions/registrations |
+  jq -e --arg number "$stale_number" 'all(.[]; .number != $number)' >/dev/null ||
+  fail "siphon-pbx lists the new extension $stale_number as registered by the deleted one's phone"
+office_status_for DELETE "/extensions/$stale_number" >/dev/null
+printf '   (the binding went from siphon-sip with the extension; the number reused is bound to nothing)\n'
 
 fi
 if step 1 "call detail records: each call reached the operator's receiver once, signed, with its disposition and the organisation's reference, a refused first delivery was retried, and a range can be sent again"; then
