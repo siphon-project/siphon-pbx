@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.21] - 2027-01-02
+
 ### Added
 
 - **A voice bot set to `full` is told what the call went through before it reached the bot.** Its brief and the
@@ -74,20 +76,6 @@ All notable changes to siphon-pbx are documented here. The format follows
   answer or cannot be reached ends in the matching NOTIFY, and the caller is put back with the phone. While the
   bot is still asking its question the REFER is refused at once with `603 Consult In Progress`, and an attended
   transfer, a Teams leg or a number the phone may not call get the refusals a dialled leg gets.
-
-### Changed
-
-- **siphon-sip 1.32.0.** A bridge that joins a browser's leg into the other leg's relay (siphon-rtp `join_leg`)
-  is formed in place, with no re-INVITE to either party, where 1.27.0 to 1.31.0 refused it. A join the engine
-  refuses (`join_leg_refused`) fails the transfer with the engine's reason in the log and the legs as they were; a
-  joined pair the engine parts (`join_error`) ends the call instead of leaving two silent legs up.
-- **siphon-rtp 1.15.0.** Adds joining a browser's leg into another call's relay in place (`join_leg`), DTLS on
-  both legs included, with recordings, DTMF blocks, tees, SIPREC and captures carried across the join, and fixes
-  a re-offer of a call the engine answered itself, a prompt or DTMF burst cutting the other party out of
-  recordings, and two crossed joins both answering busy.
-
-### Fixed
-
 - **A voice bot reads an extension that rings a Teams user as reachable, and a queue's agents as present or not.** In
   `GET /voice/sessions/{token}/destinations` an extension bound to a Teams user (and a ring group's `available`
   count) read `unavailable` because no phone of it is registered. It now reads `available`, or `busy` while the
@@ -105,6 +93,17 @@ All notable changes to siphon-pbx are documented here. The format follows
   once before, because the leg was offered a desk phone's media and a browser's leg could not be joined to the
   caller. The consult or placed leg is now offered the browser's own media (DTLS-SRTP, ICE, Opus), and the caller
   is joined to the browser once it answers.
+
+### Changed
+
+- **siphon-sip 1.32.0.** A bridge that joins a browser's leg into the other leg's relay (siphon-rtp `join_leg`)
+  is formed in place, with no re-INVITE to either party, where 1.27.0 to 1.31.0 refused it. A join the engine
+  refuses (`join_leg_refused`) fails the transfer with the engine's reason in the log and the legs as they were; a
+  joined pair the engine parts (`join_error`) ends the call instead of leaving two silent legs up.
+- **siphon-rtp 1.15.0.** Adds joining a browser's leg into another call's relay in place (`join_leg`), DTLS on
+  both legs included, with recordings, DTMF blocks, tees, SIPREC and captures carried across the join, and fixes
+  a re-offer of a call the engine answered itself, a prompt or DTMF burst cutting the other party out of
+  recordings, and two crossed joins both answering busy.
 
 ## [1.0.20] - 2026-12-31
 
